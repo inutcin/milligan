@@ -1,0 +1,55 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "plugins": ["@sig9.ch/opencode-scheduler"],
+  "instructions": [
+  ],
+  "providers": {
+     "deepseek": {
+      "package": "aisdk:@ai-sdk/openai-compatible",
+      "name": "DeepSeek",
+      "compatibility": {
+        "supportsPromptCacheKey": true
+      },
+      "models": {
+        "deepseek-flash": {
+          "name": "DeepSeek Flash"
+        }
+      }
+    }
+  },
+  "model": "deepseek/deepseek-flash",
+  "small_model": "deepseek/deepseek-flash",
+  "default_agent": "plan",
+  "mcp": {
+    "servers": {
+      "hh-ru": {
+        "type": "local",
+        "command": [
+          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/hh.ru/mcp"
+        ],
+        "enabled": true
+      },
+      "hirify-me": {
+        "type": "local",
+        "command": [
+          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/hirify.me/mcp"
+        ],
+        "enabled": true
+      },
+      "trudvsem-ru": {
+        "type": "local",
+        "command": [
+          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/trudvsem.ru/mcp"
+        ],
+        "enabled": true
+      },
+      "billy-milligan-remote-bot": {
+        "type": "local",
+        "command": [
+          "/home/r-asian/pack/Projects/Personal/milligan/mcp/messages/telegram/bots/billy_milligan_remote_bot/mcp"
+        ],
+        "enabled": true
+      }
+    }
+  }
+}

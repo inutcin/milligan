@@ -1,0 +1,1732 @@
+#!/usr/bin/env python3
+"""MCP-сервер для поиска вакансий на trudvsem.ru (открытый API портала)."""
+
+import copy
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
+
+
+SERVER_DIR = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+load_dotenv(SERVER_DIR / ".env")
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BASE_URL = os.environ.get(
+    "TRUDVSEM_BASE_URL", "https://opendata.trudvsem.ru"
+).rstrip("/")
+SITE_URL = os.environ.get("TRUDVSEM_SITE_URL", "https://trudvsem.ru").rstrip("/")
+API_PREFIX = "/api/v1"
+TIMEOUT = float(os.environ.get("TRUDVSEM_TIMEOUT", "30"))
+
+# Жёсткий лимит: не более 1 запроса в секунду, даже если в .env указано меньше.
+MIN_INTERVAL = 1.0
+try:
+    MIN_INTERVAL = max(
+        MIN_INTERVAL, float(os.environ.get("TRUDVSEM_MIN_INTERVAL", "1.0"))
+    )
+except ValueError:
+    MIN_INTERVAL = 1.0
+
+# Ретраи при ограничениях/ошибках: количество повторов и базовая пауза.
+try:
+    MAX_RETRIES = max(0, int(os.environ.get("TRUDVSEM_MAX_RETRIES", "2")))
+except ValueError:
+    MAX_RETRIES = 2
+try:
+    RETRY_DELAY = max(0.0, float(os.environ.get("TRUDVSEM_RETRY_DELAY", "5")))
+except ValueError:
+    RETRY_DELAY = 5.0
+try:
+    RETRY_MAX_DELAY = max(
+        0.0, float(os.environ.get("TRUDVSEM_RETRY_MAX_DELAY", "60"))
+    )
+except ValueError:
+    RETRY_MAX_DELAY = 60.0
+
+# Кэширование полученных вакансий: время жизни (секунды) и размер кэша.
+try:
+    CACHE_TTL = max(0.0, float(os.environ.get("TRUDVSEM_CACHE_TTL", "3600")))
+except ValueError:
+    CACHE_TTL = 3600.0
+try:
+    CACHE_MAX_SIZE = max(
+        1, int(os.environ.get("TRUDVSEM_CACHE_MAX_SIZE", "200"))
+    )
+except ValueError:
+    CACHE_MAX_SIZE = 200
+
+USER_AGENT = os.environ.get("TRUDVSEM_USER_AGENT", DEFAULT_USER_AGENT)
+
+SESSION = requests.Session()
+SESSION.headers.update(
+    {
+        "User-Agent": USER_AGENT,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+)
+
+# Справочник регионов trudvsem.ru (window.regionsList на сайте).
+REGIONS_RAW = [
+    ("2200000000000", "Алтайский край", "Алтайский"),
+    ("2800000000000", "Амурская область", "Амурская"),
+    ("2900000000000", "Архангельская область", "Архангельская"),
+    ("3000000000000", "Астраханская область", "Астраханская"),
+    ("3100000000000", "Белгородская область", "Белгородская"),
+    ("3200000000000", "Брянская область", "Брянская"),
+    ("3300000000000", "Владимирская область", "Владимирская"),
+    ("3400000000000", "Волгоградская область", "Волгоградская"),
+    ("3500000000000", "Вологодская область", "Вологодская"),
+    ("3600000000000", "Воронежская область", "Воронежская"),
+    ("9300000000000", "Донецкая Народная Республика", "Донецкая Народная"),
+    ("7900000000000", "Еврейская автономная область", "Еврейская"),
+    ("7500000000000", "Забайкальский край", "Забайкальский"),
+    ("9000000000000", "Запорожская область", "Запорожская"),
+    ("3700000000000", "Ивановская область", "Ивановская"),
+    ("3800000000000", "Иркутская область", "Иркутская"),
+    ("0700000000000", "Кабардино-Балкарская Республика", "Кабардино-Балкарская"),
+    ("3900000000000", "Калининградская область", "Калининградская"),
+    ("4000000000000", "Калужская область", "Калужская"),
+    ("4100000000000", "Камчатский край", "Камчатский"),
+    ("0900000000000", "Карачаево-Черкесская Республика", "Карачаево-Черкесская"),
+    ("4200000000000", "Кемеровская область - Кузбасс", "Кемеровская область - Кузбасс"),
+    ("4300000000000", "Кировская область", "Кировская"),
+    ("4400000000000", "Костромская область", "Костромская"),
+    ("2300000000000", "Краснодарский край", "Краснодарский"),
+    ("2400000000000", "Красноярский край", "Красноярский"),
+    ("4500000000000", "Курганская область", "Курганская"),
+    ("4600000000000", "Курская область", "Курская"),
+    ("4700000000000", "Ленинградская область", "Ленинградская"),
+    ("4800000000000", "Липецкая область", "Липецкая"),
+    ("9400000000000", "Луганская Народная Республика", "Луганская Народная"),
+    ("4900000000000", "Магаданская область", "Магаданская"),
+    ("5000000000000", "Московская область", "Московская"),
+    ("5100000000000", "Мурманская область", "Мурманская"),
+    ("8300000000000", "Ненецкий автономный округ", "Ненецкий"),
+    ("5200000000000", "Нижегородская область", "Нижегородская"),
+    ("5300000000000", "Новгородская область", "Новгородская"),
+    ("5400000000000", "Новосибирская область", "Новосибирская"),
+    ("5500000000000", "Омская область", "Омская"),
+    ("5600000000000", "Оренбургская область", "Оренбургская"),
+    ("5700000000000", "Орловская область", "Орловская"),
+    ("5800000000000", "Пензенская область", "Пензенская"),
+    ("5900000000000", "Пермский край", "Пермский"),
+    ("2500000000000", "Приморский край", "Приморский"),
+    ("6000000000000", "Псковская область", "Псковская"),
+    ("0100000000000", "Республика Адыгея (Адыгея)", "Адыгея"),
+    ("0400000000000", "Республика Алтай", "Алтай"),
+    ("0200000000000", "Республика Башкортостан", "Башкортостан"),
+    ("0300000000000", "Республика Бурятия", "Бурятия"),
+    ("0500000000000", "Республика Дагестан", "Дагестан"),
+    ("0600000000000", "Республика Ингушетия", "Ингушетия"),
+    ("0800000000000", "Республика Калмыкия", "Калмыкия"),
+    ("1000000000000", "Республика Карелия", "Карелия"),
+    ("1100000000000", "Республика Коми", "Коми"),
+    ("9100000000000", "Республика Крым", "Крым"),
+    ("1200000000000", "Республика Марий Эл", "Марий Эл"),
+    ("1300000000000", "Республика Мордовия", "Мордовия"),
+    ("1400000000000", "Республика Саха (Якутия)", "Саха (Якутия)"),
+    ("1500000000000", "Республика Северная Осетия - Алания", "Северная Осетия - Алания"),
+    ("1600000000000", "Республика Татарстан (Татарстан)", "Татарстан"),
+    ("1700000000000", "Республика Тыва", "Тыва"),
+    ("1900000000000", "Республика Хакасия", "Хакасия"),
+    ("6100000000000", "Ростовская область", "Ростовская"),
+    ("6200000000000", "Рязанская область", "Рязанская"),
+    ("6300000000000", "Самарская область", "Самарская"),
+    ("6400000000000", "Саратовская область", "Саратовская"),
+    ("6500000000000", "Сахалинская область", "Сахалинская"),
+    ("6600000000000", "Свердловская область", "Свердловская"),
+    ("9800000000000", "Сириус федеральная территория", "Сириус"),
+    ("6700000000000", "Смоленская область", "Смоленская"),
+    ("2600000000000", "Ставропольский край", "Ставропольский"),
+    ("6800000000000", "Тамбовская область", "Тамбовская"),
+    ("6900000000000", "Тверская область", "Тверская"),
+    ("7000000000000", "Томская область", "Томская"),
+    ("7100000000000", "Тульская область", "Тульская"),
+    ("7200000000000", "Тюменская область", "Тюменская"),
+    ("1800000000000", "Удмуртская Республика", "Удмуртская"),
+    ("7300000000000", "Ульяновская область", "Ульяновская"),
+    ("2700000000000", "Хабаровский край", "Хабаровский"),
+    (
+        "8600000000000",
+        "Ханты-Мансийский автономный округ - Югра",
+        "Ханты-Мансийский Автономный округ - Югра",
+    ),
+    ("9500000000000", "Херсонская область", "Херсонская"),
+    ("7400000000000", "Челябинская область", "Челябинская"),
+    ("2000000000000", "Чеченская Республика", "Чеченская"),
+    ("2100000000000", "Чувашская Республика - Чувашия", "Чувашская Республика -"),
+    ("8700000000000", "Чукотский автономный округ", "Чукотский"),
+    ("8900000000000", "Ямало-Ненецкий автономный округ", "Ямало-Ненецкий"),
+    ("7600000000000", "Ярославская область", "Ярославская"),
+    ("9900000000000", "г. Байконур", "Байконур"),
+    ("7700000000000", "г. Москва", "Москва"),
+    ("7800000000000", "г. Санкт-Петербург", "Санкт-Петербург"),
+    ("9200000000000", "г. Севастополь", "Севастополь"),
+]
+
+REGIONS = [
+    {"code": code, "name": name, "short_name": short_name}
+    for code, name, short_name in REGIONS_RAW
+]
+REGIONS_BY_CODE = {item["code"]: item for item in REGIONS}
+
+REGION_ALIASES = {
+    "москва": "7700000000000",
+    "мск": "7700000000000",
+    "московская": "5000000000000",
+    "подмосковье": "5000000000000",
+    "санкт петербург": "7800000000000",
+    "санкт-петербург": "7800000000000",
+    "спб": "7800000000000",
+    "питер": "7800000000000",
+    "севастополь": "9200000000000",
+    "байконур": "9900000000000",
+    "крым": "9100000000000",
+    "кузбасс": "4200000000000",
+    "кемерово": "4200000000000",
+    "хмао": "8600000000000",
+    "югра": "8600000000000",
+    "янао": "8900000000000",
+    "якутия": "1400000000000",
+    "саха": "1400000000000",
+    "татарстан": "1600000000000",
+    "башкирия": "0200000000000",
+    "башкортостан": "0200000000000",
+    "удмуртия": "1800000000000",
+    "мордовия": "1300000000000",
+    "марий эл": "1200000000000",
+    "северная осетия": "1500000000000",
+    "алания": "1500000000000",
+    "чечня": "2000000000000",
+    "чувашия": "2100000000000",
+    "тыва": "1700000000000",
+    "хакасия": "1900000000000",
+    # Основные города (API trudvsem ищет только по субъектам РФ).
+    "екатеринбург": "6600000000000",
+    "новосибирск": "5400000000000",
+    "нижний новгород": "5200000000000",
+    "казань": "1600000000000",
+    "челябинск": "7400000000000",
+    "омск": "5500000000000",
+    "самара": "6300000000000",
+    "тольятти": "6300000000000",
+    "ростов на дону": "6100000000000",
+    "ростов-на-дону": "6100000000000",
+    "уфа": "0200000000000",
+    "красноярск": "2400000000000",
+    "воронеж": "3600000000000",
+    "пермь": "5900000000000",
+    "волгоград": "3400000000000",
+    "краснодар": "2300000000000",
+    "сочи": "2300000000000",
+    "саратов": "6400000000000",
+    "тюмень": "7200000000000",
+    "ижевск": "1800000000000",
+    "барнаул": "2200000000000",
+    "ульяновск": "7300000000000",
+    "иркутск": "3800000000000",
+    "хабаровск": "2700000000000",
+    "владивосток": "2500000000000",
+    "ярославль": "7600000000000",
+    "махачкала": "0500000000000",
+    "томск": "7000000000000",
+    "оренбург": "5600000000000",
+    "рязань": "6200000000000",
+    "астрахань": "3000000000000",
+    "пенза": "5800000000000",
+    "липецк": "4800000000000",
+    "тула": "7100000000000",
+    "курск": "4600000000000",
+    "калининград": "3900000000000",
+    "архангельск": "2900000000000",
+    "вологда": "3500000000000",
+    "мурманск": "5100000000000",
+    "смоленск": "6700000000000",
+    "тверь": "6900000000000",
+    "орел": "5700000000000",
+    "белгород": "3100000000000",
+    "брянск": "3200000000000",
+    "владимир": "3300000000000",
+    "иваново": "3700000000000",
+    "кострома": "4400000000000",
+    "курган": "4500000000000",
+    "магадан": "4900000000000",
+    "псков": "6000000000000",
+    "салехард": "8900000000000",
+    "сургут": "8600000000000",
+    "ханты мансийск": "8600000000000",
+    "чита": "7500000000000",
+    "улан удэ": "0300000000000",
+    "чебоксары": "2100000000000",
+    "саранск": "1300000000000",
+    "йошкар ола": "1200000000000",
+    "киров": "4300000000000",
+    "сыктывкар": "1100000000000",
+    "петрозаводск": "1000000000000",
+    "нальчик": "0700000000000",
+    "черкесск": "0900000000000",
+    "владикавказ": "1500000000000",
+    "грозный": "2000000000000",
+    "майкоп": "0100000000000",
+    "элиста": "0800000000000",
+    "благовещенск": "2800000000000",
+    "южно сахалинск": "6500000000000",
+    "якутск": "1400000000000",
+    "анадырь": "8700000000000",
+    "петропавловск камчатский": "4100000000000",
+    "ставрополь": "2600000000000",
+    "тамбов": "6800000000000",
+    "великий новгород": "5300000000000",
+    "горно алтайск": "0400000000000",
+    "кызыл": "1700000000000",
+    "абакан": "1900000000000",
+}
+
+EXPERIENCE_VALUES = {
+    "noExperience": "Без опыта",
+    "between1And3": "Опыт 1–3 года",
+    "between3And6": "Опыт 3–6 лет",
+    "moreThan6": "Опыт более 6 лет",
+}
+
+EMPLOYMENT_VALUES = {
+    "full": "Полная занятость",
+    "part": "Частичная занятость",
+    "project": "Проектная / временная работа",
+    "volunteer": "Волонтёрство",
+    "probation": "Стажировка",
+}
+
+EMPLOYMENT_KEYWORDS = {
+    "full": ("полная занятость",),
+    "part": ("частичн", "неполн"),
+    "project": ("проект", "временн"),
+    "volunteer": ("волонт",),
+    "probation": ("стаж",),
+}
+
+SCHEDULE_VALUES = {
+    "fullDay": "Полный день",
+    "shift": "Сменный график",
+    "flexible": "Гибкий график",
+    "remote": "Удалённая работа",
+    "flyInFlyOut": "Вахта",
+}
+
+SCHEDULE_KEYWORDS = {
+    "fullDay": ("полный рабочий день", "полный день"),
+    "shift": ("сменн",),
+    "flexible": ("гибк", "ненормирован"),
+    "remote": ("удал", "дистанц"),
+    "flyInFlyOut": ("вахт",),
+}
+
+WORK_FORMAT_VALUES = {
+    "OFFICE": "В офисе (определяется эвристически)",
+    "REMOTE": "Удалённо (по графику/занятости/названию)",
+    "HYBRID": "Гибрид (по упоминанию «гибрид»)",
+}
+
+ORDER_BY_VALUES = {
+    "relevance": "Порядок API (по релевантности)",
+    "publication_time": "По дате публикации (локально, по странице)",
+    "salary_desc": "По убыванию зарплаты (локально, по странице)",
+    "salary_asc": "По возрастанию зарплаты (локально, по странице)",
+}
+
+CURRENCY_VALUES = {
+    "RUB": "Российский рубль",
+}
+
+PAGE_SIZE = 20
+MAX_LIMIT = 100
+VACANCY_CACHE = {}
+
+RATE_LOCK = threading.Lock()
+LAST_REQUEST_AT = 0.0
+CACHE_LOCK = threading.Lock()
+
+
+class ToolError(Exception):
+    """Ошибка выполнения инструмента (возвращается клиенту как isError)."""
+
+
+def clean_text(value):
+    if value is None:
+        return ""
+    return re.sub(r"[\s\u00a0]+", " ", str(value)).strip()
+
+
+def prune(data):
+    """Убирает пустые значения из словаря/списка."""
+    if isinstance(data, dict):
+        result = {}
+        for key, value in data.items():
+            value = prune(value)
+            if value is None or value == "" or value == []:
+                continue
+            result[key] = value
+        return result
+    if isinstance(data, list):
+        return [prune(item) for item in data if item is not None and item != ""]
+    return data
+
+
+def html_to_text(html):
+    if not html:
+        return ""
+    text = str(html)
+    if "<" not in text and "&" not in text:
+        return re.sub(r"[ \t]+", " ", text).strip()
+    soup = BeautifulSoup(text, "html.parser")
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for li in soup.find_all("li"):
+        li.insert_before("• ")
+    for tag in soup.find_all(
+        ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "tr"]
+    ):
+        tag.insert_after("\n")
+    lines = [clean_text(line) for line in soup.get_text().splitlines()]
+    result = []
+    for line in lines:
+        if line:
+            result.append(line)
+        elif result and result[-1] != "":
+            result.append("")
+    return "\n".join(result).strip()
+
+
+def normalize_region_name(value):
+    text = str(value or "").lower().replace("ё", "е")
+    text = re.sub(r"[^\w\s-]", " ", text)
+    text = text.replace("-", " ")
+    text = re.sub(r"^(?:г|гор|город)\s+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+REGION_ALIASES_NORMALIZED = {
+    normalize_region_name(key): value for key, value in REGION_ALIASES.items()
+}
+
+
+def region_item(code):
+    region = REGIONS_BY_CODE.get(code)
+    if region:
+        return dict(region)
+    return {"code": code, "name": code, "short_name": ""}
+
+
+def find_region_items(query):
+    raw = clean_text(str(query))
+    if not raw:
+        return []
+
+    if raw.isdigit():
+        code = raw
+        if len(code) <= 2:
+            code = code.zfill(2) + "0" * 11
+        if code in REGIONS_BY_CODE:
+            return [region_item(code)]
+        return []
+
+    normalized = normalize_region_name(raw)
+    if not normalized:
+        return []
+
+    alias_code = REGION_ALIASES_NORMALIZED.get(normalized)
+    if alias_code:
+        return [region_item(alias_code)]
+
+    exact = []
+    partial = []
+    for region in REGIONS:
+        names = {
+            normalize_region_name(region["name"]),
+            normalize_region_name(region["short_name"]),
+        }
+        if normalized in names:
+            exact.append(region)
+            continue
+        if any(normalized in name for name in names):
+            partial.append(region)
+
+    items = exact + partial
+    result = []
+    seen = set()
+    for region in items:
+        if region["code"] in seen:
+            continue
+        seen.add(region["code"])
+        result.append(dict(region))
+    return result
+
+
+def resolve_area_code(value):
+    raw = clean_text(str(value))
+    if not raw:
+        raise ToolError("Пустое значение региона.")
+    if raw.isdigit():
+        code = raw
+        if len(code) <= 2:
+            code = code.zfill(2) + "0" * 11
+        if code in REGIONS_BY_CODE:
+            return code
+        raise ToolError(
+            f"Регион с кодом «{raw}» не найден в справочнике trudvsem. "
+            "Используйте resolve_area."
+        )
+
+    items = find_region_items(raw)
+    if not items:
+        raise ToolError(
+            f"Не удалось определить регион «{raw}». Укажите код региона trudvsem "
+            "или уточните название (см. resolve_area)."
+        )
+    if len(items) == 1:
+        return items[0]["code"]
+
+    normalized = normalize_region_name(raw)
+    exact = [
+        item
+        for item in items
+        if normalized
+        in {
+            normalize_region_name(item["name"]),
+            normalize_region_name(item["short_name"]),
+        }
+    ]
+    if len(exact) == 1:
+        return exact[0]["code"]
+
+    variants = "; ".join(
+        f"{item['name']} ({item['code']})" for item in items[:8]
+    )
+    raise ToolError(
+        f"Регион «{raw}» определён неоднозначно. Уточните запрос или "
+        f"используйте код: {variants}"
+    )
+
+
+def polite_get(url, params=None):
+    """Один запрос за раз: блокировка на время запроса и пауза не меньше MIN_INTERVAL."""
+    global LAST_REQUEST_AT
+    with RATE_LOCK:
+        wait = LAST_REQUEST_AT + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return SESSION.get(url, params=params, timeout=TIMEOUT)
+        finally:
+            LAST_REQUEST_AT = time.monotonic()
+
+
+def parse_retry_after(response):
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_wait_seconds(attempt, response=None):
+    delay = RETRY_DELAY * (2 ** attempt)
+    retry_after = parse_retry_after(response)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    if RETRY_MAX_DELAY > 0:
+        delay = min(delay, RETRY_MAX_DELAY)
+    return max(0.0, delay)
+
+
+def format_retry_hint(wait_seconds):
+    wait_seconds = max(0.0, wait_seconds)
+    retry_at = (datetime.now() + timedelta(seconds=wait_seconds)).strftime("%H:%M:%S")
+    return (
+        f"Повторите запрос примерно через {wait_seconds:g} с "
+        f"(после {retry_at})."
+    )
+
+
+def fetch_json(path, params=None):
+    url = path if path.startswith("http") else f"{BASE_URL}{API_PREFIX}{path}"
+    attempt = 0
+    while True:
+        response = None
+        try:
+            response = polite_get(url, params=params)
+        except requests.Timeout:
+            if attempt < MAX_RETRIES:
+                time.sleep(retry_wait_seconds(attempt))
+                attempt += 1
+                continue
+            raise ToolError(f"Таймаут запроса к trudvsem ({TIMEOUT:g} с): {url}")
+        except requests.RequestException as exc:
+            if attempt < MAX_RETRIES:
+                time.sleep(retry_wait_seconds(attempt))
+                attempt += 1
+                continue
+            raise ToolError(f"Ошибка сети при запросе к trudvsem: {exc}")
+
+        payload = None
+        try:
+            payload = response.json()
+        except ValueError:
+            payload = None
+
+        api_error = ""
+        if isinstance(payload, dict):
+            meta = payload.get("meta")
+            if isinstance(meta, dict) and meta.get("error"):
+                api_error = clean_text(meta.get("error"))
+
+        retriable_status = response.status_code in (403, 429, 500, 502, 503, 504)
+        if response.status_code == 500 and api_error:
+            retriable_status = False
+        if retriable_status:
+            if attempt < MAX_RETRIES:
+                time.sleep(retry_wait_seconds(attempt, response))
+                attempt += 1
+                continue
+            wait_seconds = retry_wait_seconds(attempt, response)
+            hint = format_retry_hint(wait_seconds)
+            raise ToolError(
+                f"trudvsem ограничил доступ или временно недоступен "
+                f"(HTTP {response.status_code}). {hint}"
+            )
+
+        if response.status_code == 404:
+            raise ToolError("Ресурс API trudvsem не найден (404).")
+        if response.status_code >= 400:
+            detail = f" {api_error}" if api_error else ""
+            raise ToolError(
+                f"trudvsem API вернул ошибку HTTP {response.status_code}.{detail}"
+            )
+        if not isinstance(payload, dict):
+            raise ToolError("trudvsem вернул некорректный ответ (не JSON).")
+        if str(payload.get("status")) != "200":
+            detail = api_error or f"статус {payload.get('status')}"
+            raise ToolError(f"trudvsem API вернул ошибку: {detail}")
+        return payload
+
+
+def as_list(value, split_commas=True):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        result = []
+        for item in value:
+            result.extend(as_list(item, split_commas))
+        return result
+    text = str(value).strip()
+    if not text:
+        return []
+    if split_commas and "," in text:
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return [text]
+
+
+def as_int(value, name, minimum=None):
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"Параметр «{name}» должен быть целым числом.")
+    if minimum is not None and number < minimum:
+        raise ToolError(f"Параметр «{name}» должен быть не меньше {minimum}.")
+    return number
+
+
+def as_bool(value, name):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "да", "on"):
+        return True
+    if text in ("0", "false", "no", "нет", "off", ""):
+        return False
+    raise ToolError(f"Параметр «{name}» должен быть логическим значением.")
+
+
+def as_number(value):
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, (int, float)):
+        number = float(value)
+    else:
+        text = str(value).replace("\u00a0", "").replace(" ", "")
+        match = re.search(r"-?\d+(?:[.,]\d+)?", text)
+        if not match:
+            return None
+        try:
+            number = float(match.group(0).replace(",", "."))
+        except ValueError:
+            return None
+    if number <= 0:
+        return None
+    return int(number) if number.is_integer() else number
+
+
+def parse_experience_years(raw):
+    requirement = raw.get("requirement")
+    if not isinstance(requirement, dict):
+        return None
+    value = requirement.get("experience")
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, (int, float)):
+        return int(value)
+    match = re.search(r"\d+", str(value))
+    if match:
+        return int(match.group(0))
+    return None
+
+
+def experience_label(years):
+    if years is None:
+        return ""
+    if years <= 0:
+        return "Без опыта"
+    if years <= 3:
+        return "Опыт 1–3 года"
+    if years <= 6:
+        return "Опыт 3–6 лет"
+    return "Опыт более 6 лет"
+
+
+def normalize_currency(raw_value):
+    text = clean_text(str(raw_value or "")).lower()
+    if not text or "руб" in text or text in ("rur", "rub"):
+        return "RUB"
+    if "долл" in text or text == "usd":
+        return "USD"
+    if "евро" in text or text == "eur":
+        return "EUR"
+    return clean_text(str(raw_value))
+
+
+def extract_salary(raw):
+    salary_min = as_number(raw.get("salary_min"))
+    salary_max = as_number(raw.get("salary_max"))
+    if salary_min is not None and salary_max is not None and salary_min > salary_max:
+        salary_min, salary_max = salary_max, salary_min
+
+    salary_text = clean_text(raw.get("salary"))
+    if not salary_text and (salary_min is not None or salary_max is not None):
+        parts = []
+        if salary_min is not None and salary_max is not None:
+            if salary_min == salary_max:
+                parts.append(f"от {salary_min}")
+            else:
+                parts.append(f"от {salary_min} до {salary_max}")
+        elif salary_min is not None:
+            parts.append(f"от {salary_min}")
+        else:
+            parts.append(f"до {salary_max}")
+        parts.append("RUB")
+        salary_text = " ".join(parts)
+
+    salary_data = None
+    if salary_min is not None or salary_max is not None:
+        salary_data = {
+            "from": salary_min,
+            "to": salary_max,
+            "currency": normalize_currency(raw.get("currency")),
+        }
+    return salary_text or None, prune(salary_data)
+
+
+def salary_bounds(item):
+    data = item.get("salary_data") or {}
+    salary_min = as_number(data.get("from"))
+    salary_max = as_number(data.get("to"))
+    return salary_min, salary_max
+
+
+def infer_work_format(raw):
+    parts = [
+        clean_text(raw.get("schedule")),
+        clean_text(raw.get("employment")),
+        clean_text(raw.get("conditions")),
+        clean_text(raw.get("job-name")),
+    ]
+    text = " ".join(part for part in parts if part).lower().replace("ё", "е")
+    if "гибрид" in text:
+        return ["HYBRID"]
+    if "удал" in text or "дистанц" in text:
+        return ["REMOTE"]
+    return ["OFFICE"]
+
+
+def extract_addresses(raw):
+    container = raw.get("addresses")
+    if not isinstance(container, dict):
+        return []
+    entries = container.get("address")
+    if not isinstance(entries, list):
+        return []
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        location = clean_text(entry.get("location"))
+        lat = as_number(entry.get("lat"))
+        lng = as_number(entry.get("lng"))
+        address = {"location": location, "lat": lat, "lng": lng}
+        address = prune(address)
+        if address:
+            result.append(address)
+    return result
+
+
+def extract_contacts(raw):
+    entries = raw.get("contact_list")
+    if not isinstance(entries, list):
+        return []
+    result = []
+    for entry in entries:
+        if not isinstance(entry, dict):
+            continue
+        contact_type = clean_text(entry.get("contact_type"))
+        contact_value = clean_text(entry.get("contact_value"))
+        if contact_type or contact_value:
+            result.append({"type": contact_type, "value": contact_value})
+    return prune(result)
+
+
+def extract_skills(raw):
+    entries = raw.get("skills")
+    if not isinstance(entries, list):
+        return []
+    result = []
+    seen = set()
+    for entry in entries:
+        if isinstance(entry, dict):
+            value = (
+                entry.get("name")
+                or entry.get("skill")
+                or entry.get("skill_name")
+                or entry.get("title")
+                or ""
+            )
+        else:
+            value = entry
+        text = clean_text(value)
+        if text and text not in seen:
+            seen.add(text)
+            result.append(text)
+    return result
+
+
+def build_snippet(raw, limit=400):
+    parts = []
+    duty = clean_text(raw.get("duty"))
+    requirements = clean_text(raw.get("requirements"))
+    if duty:
+        parts.append(duty)
+    if requirements:
+        parts.append(requirements)
+    text = clean_text(" ".join(parts))
+    if len(text) > limit:
+        text = text[: limit - 1].rstrip() + "…"
+    return text
+
+
+def vacancy_url(raw, vacancy_id=None):
+    url = clean_text(raw.get("vac_url"))
+    if url:
+        return url
+    company = raw.get("company") if isinstance(raw.get("company"), dict) else {}
+    company_code = clean_text(company.get("companycode"))
+    if company_code and vacancy_id:
+        return f"{SITE_URL}/vacancy/card/{company_code}/{vacancy_id}"
+    return ""
+
+
+def vacancy_to_search_item(raw):
+    if not isinstance(raw, dict):
+        return {}
+    vacancy_id = clean_text(raw.get("id"))
+    company = raw.get("company") if isinstance(raw.get("company"), dict) else {}
+    region = raw.get("region") if isinstance(raw.get("region"), dict) else {}
+    salary_text, salary_data = extract_salary(raw)
+    years = parse_experience_years(raw)
+    addresses = extract_addresses(raw)
+    location = addresses[0]["location"] if addresses else ""
+    return prune(
+        {
+            "id": vacancy_id,
+            "title": clean_text(raw.get("job-name")),
+            "employer": clean_text(company.get("name")),
+            "employer_id": clean_text(company.get("companycode")),
+            "employer_url": clean_text(company.get("url")),
+            "salary": salary_text,
+            "salary_data": salary_data,
+            "area": clean_text(region.get("name")),
+            "area_code": clean_text(region.get("region_code")),
+            "location": location,
+            "experience": experience_label(years),
+            "experience_years": years,
+            "employment": clean_text(raw.get("employment")),
+            "schedule": clean_text(raw.get("schedule")),
+            "work_format": infer_work_format(raw),
+            "snippet": build_snippet(raw),
+            "url": vacancy_url(raw, vacancy_id),
+            "published_at": clean_text(raw.get("creation-date")),
+            "updated_at": clean_text(raw.get("date_modify")),
+        }
+    )
+
+
+def vacancy_to_detail(raw):
+    base = vacancy_to_search_item(raw)
+    company = raw.get("company") if isinstance(raw.get("company"), dict) else {}
+    requirement = (
+        raw.get("requirement") if isinstance(raw.get("requirement"), dict) else {}
+    )
+    category = raw.get("category")
+    specialisation = ""
+    if isinstance(category, dict):
+        specialisation = clean_text(category.get("specialisation"))
+    elif category:
+        specialisation = clean_text(category)
+
+    addresses = extract_addresses(raw)
+    contacts = extract_contacts(raw)
+    duty = html_to_text(raw.get("duty"))
+    requirements = html_to_text(raw.get("requirements"))
+    qualification = html_to_text(raw.get("qualification"))
+    benefit = html_to_text(raw.get("benefit"))
+
+    description_parts = []
+    if duty:
+        description_parts.append("Обязанности:\n" + duty)
+    if requirements:
+        description_parts.append("Требования:\n" + requirements)
+    if qualification:
+        description_parts.append("Квалификация:\n" + qualification)
+    if benefit:
+        description_parts.append("Льготы:\n" + benefit)
+
+    shift = raw.get("shift")
+    if isinstance(shift, list):
+        normalized_shift = [
+            clean_text(item.get("name") if isinstance(item, dict) else item)
+            for item in shift
+        ]
+        normalized_shift = [item for item in normalized_shift if item]
+    elif shift:
+        normalized_shift = [clean_text(shift)]
+    else:
+        normalized_shift = []
+
+    detail = {
+        **base,
+        "employer_inn": clean_text(company.get("inn")),
+        "employer_kpp": clean_text(company.get("kpp")),
+        "employer_ogrn": clean_text(company.get("ogrn")),
+        "employer_site": clean_text(company.get("site")),
+        "employer_email": clean_text(company.get("email")),
+        "education": clean_text(requirement.get("education")),
+        "qualification": qualification,
+        "specialisation": specialisation,
+        "code_profession": clean_text(raw.get("code_profession")),
+        "typical_position": clean_text(raw.get("typicalPosition")),
+        "skills": extract_skills(raw),
+        "work_places": raw.get("work_places"),
+        "shift": normalized_shift,
+        "conditions": clean_text(raw.get("conditions")),
+        "benefit": benefit,
+        "training_days": raw.get("trainingDays"),
+        "social_protected": clean_text(raw.get("social_protected")),
+        "work_place_type": (
+            raw.get("workPlaceType")
+            if isinstance(raw.get("workPlaceType"), dict)
+            else None
+        ),
+        "addresses": addresses,
+        "contacts": contacts,
+        "contact_person": clean_text(raw.get("contact_person")),
+        "source": clean_text(raw.get("source")),
+        "duty": duty,
+        "requirements": requirements,
+        "description": "\n\n".join(description_parts),
+    }
+    return prune(detail)
+
+
+def parse_vacancy_ref(value):
+    raw = clean_text(str(value or ""))
+    if not raw:
+        raise ToolError("Не указан id или ссылка на вакансию.")
+
+    match = re.search(r"/vacancy/card/([^/?#\s]+)/([^/?#\s]+)", raw)
+    if match:
+        return match.group(1), match.group(2)
+
+    match = re.match(r"^(?:vacancy/card/)?([^/\s]+)/([^/\s]+)$", raw)
+    if match:
+        return match.group(1), match.group(2)
+
+    if re.fullmatch(
+        r"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-"
+        r"[0-9a-fA-F]{4}-[0-9a-fA-F]{12}",
+        raw,
+    ):
+        raise ToolError(
+            "trudvsem не позволяет получить вакансию только по UUID. "
+            "Передайте полную ссылку вида "
+            "https://trudvsem.ru/vacancy/card/<companyCode>/<vacancyId> "
+            "или пару companyCode/vacancyId."
+        )
+
+    raise ToolError(
+        f"Не удалось распознать вакансию из «{raw}». Передайте ссылку вида "
+        "https://trudvsem.ru/vacancy/card/<companyCode>/<vacancyId> "
+        "или пару companyCode/vacancyId."
+    )
+
+
+def cache_get_vacancy(cache_key):
+    if CACHE_TTL <= 0:
+        return None
+    now = time.monotonic()
+    with CACHE_LOCK:
+        entry = VACANCY_CACHE.get(cache_key)
+        if not entry:
+            return None
+        saved_at, data = entry
+        if now - saved_at > CACHE_TTL:
+            VACANCY_CACHE.pop(cache_key, None)
+            return None
+        return copy.deepcopy(data)
+
+
+def cache_put_vacancy(cache_key, data):
+    if CACHE_TTL <= 0:
+        return
+    now = time.monotonic()
+    with CACHE_LOCK:
+        VACANCY_CACHE[cache_key] = (now, copy.deepcopy(data))
+        while len(VACANCY_CACHE) > CACHE_MAX_SIZE:
+            oldest = min(
+                VACANCY_CACHE, key=lambda key: VACANCY_CACHE[key][0]
+            )
+            VACANCY_CACHE.pop(oldest, None)
+
+
+def match_employment(item, selected):
+    text = clean_text(item.get("employment")).lower().replace("ё", "е")
+    if not text:
+        return False
+    for value in selected:
+        if value == "full":
+            if "полная занятость" in text:
+                return True
+            continue
+        keywords = EMPLOYMENT_KEYWORDS.get(value, ())
+        if any(keyword in text for keyword in keywords):
+            return True
+    return False
+
+
+def match_schedule(item, selected):
+    text = clean_text(item.get("schedule")).lower().replace("ё", "е")
+    if not text:
+        return False
+    for value in selected:
+        if value == "fullDay":
+            if "неполн" in text:
+                continue
+            if any(
+                keyword in text for keyword in SCHEDULE_KEYWORDS["fullDay"]
+            ):
+                return True
+            continue
+        keywords = SCHEDULE_KEYWORDS.get(value, ())
+        if any(keyword in text for keyword in keywords):
+            return True
+    return False
+
+
+def match_experience(item, selected):
+    years = item.get("experience_years")
+    if years is None:
+        return False
+    for value in selected:
+        if value == "noExperience" and years == 0:
+            return True
+        if value == "between1And3" and 1 <= years <= 3:
+            return True
+        if value == "between3And6" and 3 <= years <= 6:
+            return True
+        if value == "moreThan6" and years > 6:
+            return True
+    return False
+
+
+def sort_vacancies(items, order_by):
+    if order_by == "relevance":
+        return items
+    if order_by == "publication_time":
+        return sorted(
+            items,
+            key=lambda item: (str(item.get("published_at") or ""), str(item.get("id") or "")),
+            reverse=True,
+        )
+
+    def salary_sort_key(item):
+        salary_min, salary_max = salary_bounds(item)
+        if order_by == "salary_desc":
+            value = salary_max if salary_max is not None else salary_min
+            return (value is None, -(value or 0))
+        value = salary_min if salary_min is not None else salary_max
+        return (value is None, value or 0)
+
+    return sorted(items, key=salary_sort_key)
+
+
+def search_vacancies(args):
+    text = clean_text(str(args.get("text") or ""))
+    if not text:
+        raise ToolError("Параметр «text» обязателен: укажите поисковый запрос.")
+
+    page = as_int(args.get("page"), "page", minimum=0) or 0
+    limit = as_int(args.get("limit"), "limit", minimum=1)
+    if limit is None:
+        limit = PAGE_SIZE
+    if limit > MAX_LIMIT:
+        raise ToolError(
+            f"Параметр «limit» не должен превышать {MAX_LIMIT} (ограничение API)."
+        )
+    offset = page * limit
+
+    area_arg = args.get("area")
+    if area_arg is None:
+        area_arg = args.get("region")
+    region_codes = []
+    for value in as_list(area_arg):
+        code = resolve_area_code(value)
+        if code not in region_codes:
+            region_codes.append(code)
+
+    salary = as_int(args.get("salary"), "salary", minimum=0)
+    only_with_salary = as_bool(args.get("only_with_salary"), "only_with_salary")
+
+    currency = args.get("currency")
+    if currency is not None and clean_text(str(currency)):
+        currency = clean_text(str(currency)).upper()
+        if currency == "RUR":
+            currency = "RUB"
+        if currency not in CURRENCY_VALUES:
+            raise ToolError(
+                "На trudvsem доступна только валюта RUB (значения USD/EUR "
+                "не поддерживаются API)."
+            )
+
+    local_filters = []
+    experience = as_list(args.get("experience"))
+    for value in experience:
+        if value not in EXPERIENCE_VALUES:
+            raise ToolError(
+                f"Недопустимое значение experience «{value}». Допустимо: "
+                + ", ".join(EXPERIENCE_VALUES)
+            )
+    if experience:
+        local_filters.append("experience")
+
+    employment = as_list(args.get("employment"))
+    for value in employment:
+        if value not in EMPLOYMENT_VALUES:
+            raise ToolError(
+                f"Недопустимое значение employment «{value}». Допустимо: "
+                + ", ".join(EMPLOYMENT_VALUES)
+            )
+    if employment:
+        local_filters.append("employment")
+
+    schedule = as_list(args.get("schedule"))
+    for value in schedule:
+        if value not in SCHEDULE_VALUES:
+            raise ToolError(
+                f"Недопустимое значение schedule «{value}». Допустимо: "
+                + ", ".join(SCHEDULE_VALUES)
+            )
+    if schedule:
+        local_filters.append("schedule")
+
+    work_format = []
+    for value in as_list(args.get("work_format")):
+        normalized = value.upper()
+        if normalized not in WORK_FORMAT_VALUES:
+            raise ToolError(
+                f"Недопустимое значение work_format «{value}». Допустимо: "
+                + ", ".join(WORK_FORMAT_VALUES)
+            )
+        work_format.append(normalized)
+    if work_format:
+        local_filters.append("work_format")
+
+    if salary is not None:
+        local_filters.append("salary")
+    if only_with_salary:
+        local_filters.append("only_with_salary")
+
+    order_by = args.get("order_by")
+    if order_by is not None and clean_text(str(order_by)):
+        order_by = clean_text(str(order_by))
+        if order_by not in ORDER_BY_VALUES:
+            raise ToolError(
+                "Недопустимое значение order_by. Допустимо: "
+                + ", ".join(ORDER_BY_VALUES)
+            )
+    else:
+        order_by = "relevance"
+    if order_by != "relevance":
+        local_filters.append("order_by")
+
+    experience_from = as_int(
+        args.get("experience_from"), "experience_from", minimum=0
+    )
+    experience_to = as_int(args.get("experience_to"), "experience_to", minimum=0)
+    if (
+        experience_from is not None
+        and experience_to is not None
+        and experience_from > experience_to
+    ):
+        raise ToolError(
+            "Параметр «experience_from» не может быть больше «experience_to»."
+        )
+
+    modified_from = clean_text(str(args.get("modified_from") or ""))
+    modified_to = clean_text(str(args.get("modified_to") or ""))
+    for name, value in (
+        ("modified_from", modified_from),
+        ("modified_to", modified_to),
+    ):
+        if value and not re.match(r"^\d{4}-\d{2}-\d{2}", value):
+            raise ToolError(
+                f"Параметр «{name}» должен быть датой ISO 8601, например "
+                "2026-12-01T00:00:00Z."
+            )
+
+    base_params = {
+        "limit": str(limit),
+        "offset": str(offset),
+        "text": text,
+    }
+    if experience_from is not None:
+        base_params["experienceFrom"] = str(experience_from)
+    if experience_to is not None:
+        base_params["experienceTo"] = str(experience_to)
+    if modified_from:
+        base_params["modifiedFrom"] = modified_from
+    if modified_to:
+        base_params["modifiedTo"] = modified_to
+
+    if not region_codes:
+        paths = ["/vacancies"]
+    else:
+        paths = [f"/vacancies/region/{code}" for code in region_codes]
+
+    total = 0
+    raw_vacancies = []
+    for path in paths:
+        payload = fetch_json(path, params=base_params)
+        meta = payload.get("meta") if isinstance(payload.get("meta"), dict) else {}
+        try:
+            total += int(meta.get("total") or 0)
+        except (TypeError, ValueError):
+            pass
+        results = payload.get("results")
+        if not isinstance(results, dict):
+            continue
+        entries = results.get("vacancies")
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, dict):
+                continue
+            raw = entry.get("vacancy")
+            if isinstance(raw, dict):
+                raw_vacancies.append(raw)
+
+    seen_ids = set()
+    unique_raw = []
+    for raw in raw_vacancies:
+        vacancy_id = clean_text(raw.get("id"))
+        key = vacancy_id or clean_text(raw.get("vac_url"))
+        if key and key in seen_ids:
+            continue
+        if key:
+            seen_ids.add(key)
+        unique_raw.append(raw)
+
+    vacancies = [vacancy_to_search_item(raw) for raw in unique_raw]
+    vacancies = [item for item in vacancies if item]
+
+    filtered = []
+    for item in vacancies:
+        if only_with_salary:
+            salary_min, salary_max = salary_bounds(item)
+            if salary_min is None and salary_max is None and not item.get("salary"):
+                continue
+        if salary is not None:
+            if not item.get("salary_data"):
+                continue
+            _, salary_max = salary_bounds(item)
+            salary_min_value, _ = salary_bounds(item)
+            best = salary_max if salary_max is not None else salary_min_value
+            if best is None or best < salary:
+                continue
+        if experience and not match_experience(item, experience):
+            continue
+        if employment and not match_employment(item, employment):
+            continue
+        if schedule and not match_schedule(item, schedule):
+            continue
+        if work_format:
+            item_formats = item.get("work_format") or []
+            if not any(value in item_formats for value in work_format):
+                continue
+        filtered.append(item)
+
+    filtered = sort_vacancies(filtered, order_by)
+    if len(paths) > 1:
+        # При нескольких регионах limit задаёт общий размер страницы.
+        filtered = filtered[:limit]
+    pages = math.ceil(total / limit) if total else 0
+
+    result = {
+        "query": text,
+        "found": total,
+        "total": total,
+        "page": page,
+        "pages": pages,
+        "limit": limit,
+        "count": len(filtered),
+        "local_filters_applied": local_filters,
+        "vacancies": filtered,
+    }
+    if local_filters:
+        result["note"] = (
+            "found/pages — итог API без учёта локальных фильтров; count — "
+            "число вакансий после фильтрации/сортировки текущей страницы. "
+            "Для большего охвата используйте limit=100 или уточняйте запрос."
+        )
+    return prune(result)
+
+
+def get_vacancy(args):
+    company_code, vacancy_id = parse_vacancy_ref(args.get("id") or args.get("url"))
+    cache_key = f"{company_code}/{vacancy_id}"
+    cached = cache_get_vacancy(cache_key)
+    if cached is not None:
+        return cached
+
+    try:
+        payload = fetch_json(f"/vacancies/vacancy/{company_code}/{vacancy_id}")
+    except ToolError as exc:
+        raise ToolError(
+            f"Не удалось получить вакансию {company_code}/{vacancy_id} "
+            f"с trudvsem: {exc}"
+        )
+
+    results = payload.get("results")
+    entries = results.get("vacancies") if isinstance(results, dict) else None
+    raw = None
+    if isinstance(entries, list) and entries:
+        first = entries[0]
+        if isinstance(first, dict):
+            raw = first.get("vacancy")
+    if not isinstance(raw, dict):
+        raise ToolError(
+            f"Вакансия {company_code}/{vacancy_id} не найдена на trudvsem "
+            "(возможно, удалена или изменились реквизиты ссылки)."
+        )
+
+    result = vacancy_to_detail(raw)
+    if not result.get("title") and not result.get("id"):
+        raise ToolError(
+            "Не удалось разобрать данные вакансии trudvsem "
+            "(возможно, изменился формат ответа API)."
+        )
+    cache_put_vacancy(cache_key, result)
+    return result
+
+
+def resolve_area(args):
+    query = clean_text(str(args.get("query") or ""))
+    if not query:
+        raise ToolError(
+            "Параметр «query» обязателен: укажите название города или региона."
+        )
+    items = find_region_items(query)
+    if not items:
+        raise ToolError(
+            f"Регион «{query}» не найден. Попробуйте другое название, "
+            "название субъекта РФ или код региона trudvsem."
+        )
+    return prune({"query": query, "items": items})
+
+
+def list_filters(args=None):
+    return {
+        "area": (
+            "Код региона trudvsem (13 цифр, например 7700000000000 или "
+            "двухзначный 77), название субъекта РФ или города (например, "
+            "«Москва», «СПб», «Екатеринбург»), либо список регионов. "
+            "API trudvsem ищет только по субъектам РФ; для подбора кода "
+            "используйте resolve_area."
+        ),
+        "experience": EXPERIENCE_VALUES,
+        "employment": EMPLOYMENT_VALUES,
+        "schedule": SCHEDULE_VALUES,
+        "work_format": WORK_FORMAT_VALUES,
+        "order_by": ORDER_BY_VALUES,
+        "currency": CURRENCY_VALUES,
+        "native": {
+            "page": "Номер страницы с 0; размер страницы задаётся limit.",
+            "limit": (
+                f"Число вакансий на странице, по умолчанию {PAGE_SIZE}, "
+                f"максимум {MAX_LIMIT} (ограничение API)."
+            ),
+            "experience_from": "Минимальный требуемый опыт, лет (передаётся в API).",
+            "experience_to": "Максимальный требуемый опыт, лет (передаётся в API).",
+            "modified_from": "Начало периода изменения, ISO 8601 (например 2026-12-01T00:00:00Z).",
+            "modified_to": "Конец периода изменения, ISO 8601.",
+        },
+        "filtering": (
+            "text, регион, experience_from/to, modified_from/to, page и limit "
+            "применяются на стороне API. salary, only_with_salary, experience, "
+            "employment, schedule, work_format и order_by фильтруются/сортируются "
+            "локально по текущей странице (до 100 вакансий): found/pages остаются "
+            "итогом API без локальных фильтров, count — количество после фильтров. "
+            "work_format определяется эвристически по графику/занятости/названию."
+        ),
+    }
+
+
+TOOLS = [
+    {
+        "name": "search_vacancies",
+        "description": (
+            "Поиск вакансий на trudvsem.ru. Возвращает количество найденных "
+            "вакансий, номер страницы и список вакансий с зарплатой, "
+            "работодателем, регионом, опытом, графиком и форматом работы. "
+            "Фильтры salary, experience, employment, schedule, work_format и "
+            "order_by применяются локально к текущей странице; found/pages — "
+            "итог API без локальных фильтров."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Поисковый запрос (например, «python разработчик»).",
+                },
+                "area": {
+                    "description": (
+                        "Регион: 13-значный код trudvsem, двухзначный код "
+                        "субъекта РФ, название субъекта/города или список "
+                        "регионов (например, «Москва» или [\"Москва\", \"Самара\"])."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "integer"},
+                        {
+                            "type": "array",
+                            "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        },
+                    ],
+                },
+                "salary": {
+                    "type": "integer",
+                    "description": (
+                        "Минимальная зарплата в рублях; локальный фильтр по "
+                        "текущей странице."
+                    ),
+                },
+                "currency": {
+                    "type": "string",
+                    "description": "Валюта зарплаты: только RUB.",
+                },
+                "only_with_salary": {
+                    "type": "boolean",
+                    "description": "Только вакансии с указанной зарплатой (локально).",
+                },
+                "experience": {
+                    "description": (
+                        "Опыт работы: noExperience, between1And3, between3And6, "
+                        "moreThan6 (строка или список; локальный фильтр)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "employment": {
+                    "description": (
+                        "Тип занятости: full, part, project, volunteer, probation "
+                        "(строка или список; локальный фильтр)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "schedule": {
+                    "description": (
+                        "График работы: fullDay, shift, flexible, remote, "
+                        "flyInFlyOut (строка или список; локальный фильтр)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "work_format": {
+                    "description": (
+                        "Формат работы: OFFICE, REMOTE, HYBRID (строка или список; "
+                        "локальный эвристический фильтр)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "order_by": {
+                    "type": "string",
+                    "description": (
+                        "Сортировка: relevance (по умолчанию), publication_time, "
+                        "salary_desc, salary_asc. Локально по текущей странице."
+                    ),
+                },
+                "page": {
+                    "type": "integer",
+                    "description": (
+                        f"Номер страницы результатов (с 0, по {PAGE_SIZE} вакансий "
+                        "по умолчанию)."
+                    ),
+                },
+                "limit": {
+                    "type": "integer",
+                    "description": (
+                        f"Число вакансий на странице (1..{MAX_LIMIT}, "
+                        f"по умолчанию {PAGE_SIZE})."
+                    ),
+                },
+                "experience_from": {
+                    "type": "integer",
+                    "description": "Минимальный требуемый опыт, лет (параметр API).",
+                },
+                "experience_to": {
+                    "type": "integer",
+                    "description": "Максимальный требуемый опыт, лет (параметр API).",
+                },
+                "modified_from": {
+                    "type": "string",
+                    "description": (
+                        "Начало периода изменения вакансий в ISO 8601 "
+                        "(например 2026-12-01T00:00:00Z)."
+                    ),
+                },
+                "modified_to": {
+                    "type": "string",
+                    "description": "Конец периода изменения вакансий в ISO 8601.",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "get_vacancy",
+        "description": (
+            "Получить полную информацию о вакансии trudvsem по ссылке или паре "
+            "companyCode/vacancyId: зарплата, работодатель, регион, график, "
+            "опыт, образование, навыки, контакты, обязанности, требования и описание."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": (
+                        "Ссылка вида https://trudvsem.ru/vacancy/card/"
+                        "<companyCode>/<vacancyId> или пара companyCode/vacancyId."
+                    ),
+                }
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "resolve_area",
+        "description": (
+            "Найти код региона trudvsem по названию субъекта РФ или города "
+            "для использования в фильтре area."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": (
+                        "Название города или региона (например, «Москва») "
+                        "или числовой код."
+                    ),
+                }
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "list_filters",
+        "description": (
+            "Справочник допустимых значений фильтров поиска вакансий trudvsem "
+            "(опыт, занятость, график, формат работы, сортировка, валюта, "
+            "параметры API и правила локальной фильтрации)."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+TOOL_HANDLERS = {
+    "search_vacancies": search_vacancies,
+    "get_vacancy": get_vacancy,
+    "resolve_area": resolve_area,
+    "list_filters": list_filters,
+}
+
+
+def call_tool(name, arguments):
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise ToolError(f"Неизвестный инструмент: {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ToolError("Аргументы инструмента должны быть объектом JSON.")
+    return handler(arguments)
+
+
+def handle_request(method, params):
+    if method == "initialize":
+        protocol_version = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "protocolVersion": protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "trudvsem-ru", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments")
+        try:
+            result = call_tool(name, arguments)
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+            return {"content": [{"type": "text", "text": text}]}
+        except ToolError as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        except Exception as exc:  # noqa: BLE001 — не роняем MCP-сервер
+            print(f"[trudvsem.ru mcp] internal error: {exc!r}", file=sys.stderr)
+            return {
+                "content": [
+                    {"type": "text", "text": f"Внутренняя ошибка MCP-сервера: {exc}"}
+                ],
+                "isError": True,
+            }
+    raise LookupError(method)
+
+
+def send_message(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            message = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        method = message.get("method")
+        if not method:
+            continue
+        message_id = message.get("id")
+        if message_id is None:
+            # Уведомления (например, notifications/initialized) ответа не требуют.
+            continue
+        params = message.get("params") or {}
+        try:
+            result = handle_request(method, params)
+            send_message({"jsonrpc": "2.0", "id": message_id, "result": result})
+        except LookupError:
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[trudvsem.ru mcp] request error: {exc!r}", file=sys.stderr)
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

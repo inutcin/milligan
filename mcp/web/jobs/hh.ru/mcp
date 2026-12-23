@@ -1,0 +1,1237 @@
+#!/usr/bin/env python3
+"""MCP-сервер для поиска вакансий на hh.ru (скрапинг публичного сайта)."""
+
+import copy
+import html as html_lib
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+from urllib.parse import urljoin
+
+import requests
+from bs4 import BeautifulSoup
+
+
+SERVER_DIR = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+load_dotenv(SERVER_DIR / ".env")
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BASE_URL = os.environ.get("HH_BASE_URL", "https://hh.ru").rstrip("/")
+AREA_SUGGEST_URL = os.environ.get(
+    "HH_AREA_SUGGEST_URL", "https://api.hh.ru/suggests/areas"
+)
+TIMEOUT = float(os.environ.get("HH_TIMEOUT", "30"))
+
+# Троттлинг: минимальный интервал между HTTP-запросами к hh.ru (секунды).
+try:
+    MIN_INTERVAL = max(0.0, float(os.environ.get("HH_MIN_INTERVAL", "1.0")))
+except ValueError:
+    MIN_INTERVAL = 1.0
+
+# Ретраи при капче/HTTP 403/429: количество повторов и базовая пауза (секунды).
+try:
+    MAX_RETRIES = max(0, int(os.environ.get("HH_MAX_RETRIES", "2")))
+except ValueError:
+    MAX_RETRIES = 2
+try:
+    RETRY_DELAY = max(0.0, float(os.environ.get("HH_RETRY_DELAY", "5")))
+except ValueError:
+    RETRY_DELAY = 5.0
+try:
+    RETRY_MAX_DELAY = max(0.0, float(os.environ.get("HH_RETRY_MAX_DELAY", "60")))
+except ValueError:
+    RETRY_MAX_DELAY = 60.0
+
+# Кэширование полученных вакансий: время жизни (секунды) и размер кэша.
+try:
+    CACHE_TTL = max(0.0, float(os.environ.get("HH_CACHE_TTL", "3600")))
+except ValueError:
+    CACHE_TTL = 3600.0
+try:
+    CACHE_MAX_SIZE = max(1, int(os.environ.get("HH_CACHE_MAX_SIZE", "200")))
+except ValueError:
+    CACHE_MAX_SIZE = 200
+
+USER_AGENT = os.environ.get("HH_USER_AGENT", DEFAULT_USER_AGENT)
+
+SESSION = requests.Session()
+SESSION.headers.update(
+    {
+        "User-Agent": USER_AGENT,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+)
+
+FALLBACK_AREAS = {
+    "москва": "1",
+    "мск": "1",
+    "санкт-петербург": "2",
+    "спб": "2",
+    "питер": "2",
+    "екатеринбург": "3",
+    "новосибирск": "4",
+    "самара": "78",
+    "россия": "113",
+}
+
+EXPERIENCE_VALUES = {
+    "noExperience": "Без опыта",
+    "between1And3": "Опыт 1–3 года",
+    "between3And6": "Опыт 3–6 лет",
+    "moreThan6": "Опыт более 6 лет",
+}
+
+EMPLOYMENT_VALUES = {
+    "full": "Полная занятость",
+    "part": "Частичная занятость",
+    "project": "Проектная работа",
+    "volunteer": "Волонтёрство",
+    "probation": "Стажировка",
+}
+
+SCHEDULE_VALUES = {
+    "fullDay": "Полный день",
+    "shift": "Сменный график",
+    "flexible": "Гибкий график",
+    "remote": "Удалённая работа",
+    "flyInFlyOut": "Вахта",
+}
+
+WORK_FORMAT_VALUES = {
+    "OFFICE": "В офисе",
+    "REMOTE": "Удалённо",
+    "HYBRID": "Гибрид",
+}
+
+ORDER_BY_VALUES = {
+    "relevance": "По релевантности",
+    "publication_time": "По дате публикации",
+    "salary_desc": "По убыванию зарплаты",
+    "salary_asc": "По возрастанию зарплаты",
+}
+
+CURRENCY_VALUES = {
+    "RUB": "Российский рубль",
+    "USD": "Доллар США",
+    "EUR": "Евро",
+}
+
+PAGE_SIZE = 20
+AREA_CACHE = {}
+VACANCY_CACHE = {}
+
+RATE_LOCK = threading.Lock()
+LAST_REQUEST_AT = 0.0
+CACHE_LOCK = threading.Lock()
+
+
+class ToolError(Exception):
+    """Ошибка выполнения инструмента (возвращается клиенту как isError)."""
+
+
+def clean_text(value):
+    if not value:
+        return ""
+    return re.sub(r"[\s\u00a0]+", " ", value).strip()
+
+
+def prune(data):
+    """Убирает пустые значения из словаря/списка."""
+    if isinstance(data, dict):
+        result = {}
+        for key, value in data.items():
+            value = prune(value)
+            if value is None or value == "" or value == []:
+                continue
+            result[key] = value
+        return result
+    if isinstance(data, list):
+        return [prune(item) for item in data if item is not None and item != ""]
+    return data
+
+
+def html_to_text(html):
+    if not html:
+        return ""
+    soup = BeautifulSoup(html, "html.parser")
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for li in soup.find_all("li"):
+        li.insert_before("• ")
+    for tag in soup.find_all(
+        ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "tr"]
+    ):
+        tag.insert_after("\n")
+    lines = [clean_text(line) for line in soup.get_text().splitlines()]
+    result = []
+    for line in lines:
+        if line:
+            result.append(line)
+        elif result and result[-1] != "":
+            result.append("")
+    return "\n".join(result).strip()
+
+
+def throttle():
+    """Сериализует запросы и выдерживает паузу не меньше MIN_INTERVAL между ними."""
+    global LAST_REQUEST_AT
+    with RATE_LOCK:
+        if MIN_INTERVAL > 0:
+            wait = LAST_REQUEST_AT + MIN_INTERVAL - time.monotonic()
+            if wait > 0:
+                time.sleep(wait)
+        LAST_REQUEST_AT = time.monotonic()
+
+
+def polite_get(url, params=None):
+    throttle()
+    return SESSION.get(url, params=params, timeout=TIMEOUT)
+
+
+def parse_retry_after(response):
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_wait_seconds(attempt, response=None):
+    delay = RETRY_DELAY * (2 ** attempt)
+    retry_after = parse_retry_after(response)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    if RETRY_MAX_DELAY > 0:
+        delay = min(delay, RETRY_MAX_DELAY)
+    return max(0.0, delay)
+
+
+def format_retry_hint(wait_seconds):
+    wait_seconds = max(0.0, wait_seconds)
+    retry_at = (datetime.now() + timedelta(seconds=wait_seconds)).strftime("%H:%M:%S")
+    return (
+        f"Повторите запрос примерно через {wait_seconds:g} с "
+        f"(после {retry_at})."
+    )
+
+
+def fetch(url, params=None):
+    attempt = 0
+    while True:
+        try:
+            response = polite_get(url, params=params)
+        except requests.Timeout:
+            raise ToolError(f"Таймаут запроса к hh.ru ({TIMEOUT:g} с): {url}")
+        except requests.RequestException as exc:
+            raise ToolError(f"Ошибка сети при запросе к hh.ru: {exc}")
+
+        is_captcha = "captcha" in response.url.lower()
+        is_limited = response.status_code in (403, 429)
+        if is_captcha or is_limited:
+            if attempt < MAX_RETRIES:
+                time.sleep(retry_wait_seconds(attempt, response))
+                attempt += 1
+                continue
+            wait_seconds = retry_wait_seconds(attempt, response)
+            hint = format_retry_hint(wait_seconds)
+            if is_captcha:
+                raise ToolError(
+                    "hh.ru запросил капчу; автоматический доступ временно ограничен. "
+                    + hint
+                )
+            raise ToolError(
+                f"hh.ru ограничил доступ (HTTP {response.status_code}). "
+                "Возможно, сработала антибот-защита. " + hint
+            )
+
+        if response.status_code == 404:
+            raise ToolError("Страница hh.ru не найдена (404).")
+        if response.status_code >= 400:
+            raise ToolError(f"hh.ru вернул ошибку HTTP {response.status_code}.")
+        if not response.encoding or response.encoding.lower() == "iso-8859-1":
+            response.encoding = "utf-8"
+        return response
+
+
+def suggest_areas(query):
+    key = query.strip().lower()
+    if key in AREA_CACHE:
+        return AREA_CACHE[key]
+
+    items = []
+    try:
+        response = polite_get(AREA_SUGGEST_URL, params={"text": query})
+        if response.ok:
+            payload = response.json()
+            for item in payload.get("items", []):
+                parent = item.get("parent") or {}
+                items.append(
+                    {
+                        "id": str(item.get("id")),
+                        "name": clean_text(item.get("text")),
+                        "parent": clean_text(parent.get("text")),
+                    }
+                )
+    except (requests.RequestException, ValueError):
+        items = []
+
+    if not items:
+        alias = FALLBACK_AREAS.get(key)
+        if alias:
+            items = [
+                {
+                    "id": alias,
+                    "name": query.strip(),
+                    "parent": "",
+                    "fallback": True,
+                }
+            ]
+
+    AREA_CACHE[key] = items
+    return items
+
+
+def resolve_area_id(value):
+    raw = str(value).strip()
+    if not raw:
+        raise ToolError("Пустое значение региона.")
+    if raw.isdigit():
+        return raw
+
+    alias = FALLBACK_AREAS.get(raw.lower())
+    if alias:
+        return alias
+
+    items = suggest_areas(raw)
+    if not items:
+        raise ToolError(
+            f"Не удалось определить регион «{raw}». "
+            "Укажите числовой id региона hh.ru или уточните название."
+        )
+    for item in items:
+        if item["name"].lower() == raw.lower():
+            return item["id"]
+    return items[0]["id"]
+
+
+def as_list(value, split_commas=True):
+    if value is None:
+        return []
+    if isinstance(value, (list, tuple)):
+        result = []
+        for item in value:
+            result.extend(as_list(item, split_commas))
+        return result
+    text = str(value).strip()
+    if not text:
+        return []
+    if split_commas and "," in text:
+        return [part.strip() for part in text.split(",") if part.strip()]
+    return [text]
+
+
+def as_int(value, name, minimum=None):
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"Параметр «{name}» должен быть целым числом.")
+    if minimum is not None and number < minimum:
+        raise ToolError(f"Параметр «{name}» должен быть не меньше {minimum}.")
+    return number
+
+
+def as_bool(value, name):
+    if value is None:
+        return False
+    if isinstance(value, bool):
+        return value
+    text = str(value).strip().lower()
+    if text in ("1", "true", "yes", "да", "on"):
+        return True
+    if text in ("0", "false", "no", "нет", "off", ""):
+        return False
+    raise ToolError(f"Параметр «{name}» должен быть логическим значением.")
+
+
+def parse_found(header_text):
+    text = clean_text(header_text).lower()
+    if not text:
+        return None
+    match = re.search(r"найден[оа]?\s+([\d\s]+)\s+вакан", text)
+    if match:
+        digits = re.sub(r"\D", "", match.group(1))
+        if digits:
+            return int(digits)
+    if "ничего не найдено" in text or "вакансий не найдено" in text:
+        return 0
+    if "нет вакансий" in text:
+        return 0
+    return None
+
+
+def extract_salary(card):
+    element = card.select_one('[data-qa="vacancy-serp__vacancy-compensation"]')
+    if element:
+        text = clean_text(element.get_text(" ", strip=True))
+        if text:
+            return text
+
+    number = card.find("data", attrs={"value": re.compile(r"^\d+$")})
+    if number:
+        parent = number.find_parent("span")
+        if parent:
+            text = clean_text(parent.get_text(" ", strip=True))
+            if text:
+                return text
+    return None
+
+
+def parse_search_card(card):
+    title_link = card.select_one('[data-qa="serp-item__title"]')
+    href = title_link.get("href") if title_link else None
+    vacancy_id = None
+    if href:
+        match = re.search(r"/vacancy/(\d+)", href)
+        if match:
+            vacancy_id = match.group(1)
+    if not vacancy_id:
+        inner = card.find(id=re.compile(r"^\d+$"))
+        if inner:
+            vacancy_id = inner.get("id")
+
+    title = clean_text(title_link.get_text(" ", strip=True)) if title_link else ""
+    if not title:
+        title_el = card.select_one('[data-qa="serp-item__title-text"]')
+        if title_el:
+            title = clean_text(title_el.get_text(" ", strip=True))
+
+    employer_link = card.select_one('[data-qa="vacancy-serp__vacancy-employer"]')
+    employer_el = employer_link or card.select_one(
+        '[data-qa="vacancy-serp__vacancy-employer-text"]'
+    )
+    employer = clean_text(employer_el.get_text(" ", strip=True)) if employer_el else ""
+    employer_id = None
+    employer_url = None
+    if employer_link and employer_link.get("href"):
+        match = re.search(r"/employer/(\d+)", employer_link["href"])
+        if match:
+            employer_id = match.group(1)
+            employer_url = urljoin(BASE_URL + "/", f"/employer/{employer_id}")
+
+    address_el = card.select_one('[data-qa="vacancy-serp__vacancy-address"]')
+    area = clean_text(address_el.get_text(" ", strip=True)) if address_el else ""
+    metro = []
+    for element in card.select('[data-qa="address-metro-station-name"]'):
+        name = clean_text(element.get_text(" ", strip=True))
+        if name and name not in metro:
+            metro.append(name)
+
+    experience_el = card.find(
+        attrs={"data-qa": re.compile(r"^vacancy-serp__vacancy-work-experience-")}
+    )
+    experience = (
+        clean_text(experience_el.get_text(" ", strip=True)) if experience_el else ""
+    )
+
+    work_format = []
+    for element in card.select('[data-qa^="vacancy-label-"]'):
+        label = clean_text(element.get_text(" ", strip=True))
+        if label and label not in work_format:
+            work_format.append(label)
+
+    snippet_parts = []
+    for element in card.select('[data-qa*="snippet"]'):
+        text = clean_text(element.get_text(" ", strip=True))
+        if text and text not in snippet_parts:
+            snippet_parts.append(text)
+
+    item = {
+        "id": vacancy_id,
+        "title": title,
+        "employer": employer,
+        "employer_id": employer_id,
+        "employer_url": employer_url,
+        "salary": extract_salary(card),
+        "area": area,
+        "metro": metro,
+        "experience": experience,
+        "work_format": work_format,
+        "snippet": " ".join(snippet_parts) if snippet_parts else None,
+        "url": f"{BASE_URL}/vacancy/{vacancy_id}" if vacancy_id else None,
+    }
+    return prune(item)
+
+
+def search_vacancies(args):
+    text = clean_text(str(args.get("text") or ""))
+    if not text:
+        raise ToolError("Параметр «text» обязателен: укажите поисковый запрос.")
+
+    params = [("text", text)]
+
+    area_arg = args.get("area")
+    if area_arg is not None:
+        areas = area_arg if isinstance(area_arg, (list, tuple)) else [area_arg]
+        for area in areas:
+            if str(area).strip():
+                params.append(("area", resolve_area_id(area)))
+
+    salary = as_int(args.get("salary"), "salary", minimum=0)
+    if salary is not None:
+        params.append(("salary", str(salary)))
+    if as_bool(args.get("only_with_salary"), "only_with_salary"):
+        params.append(("only_with_salary", "true"))
+
+    currency = args.get("currency")
+    if currency:
+        currency = str(currency).strip().upper()
+        if currency not in CURRENCY_VALUES:
+            raise ToolError(
+                "Недопустимое значение currency. Допустимо: "
+                + ", ".join(CURRENCY_VALUES)
+            )
+        params.append(("currency", currency))
+
+    filter_values = {
+        "experience": EXPERIENCE_VALUES,
+        "employment": EMPLOYMENT_VALUES,
+        "schedule": SCHEDULE_VALUES,
+    }
+    for field, allowed in filter_values.items():
+        for value in as_list(args.get(field)):
+            if value not in allowed:
+                raise ToolError(
+                    f"Недопустимое значение {field} «{value}». Допустимо: "
+                    + ", ".join(allowed)
+                )
+            params.append((field, value))
+
+    for value in as_list(args.get("work_format")):
+        normalized = value.upper()
+        if normalized not in WORK_FORMAT_VALUES:
+            raise ToolError(
+                f"Недопустимое значение work_format «{value}». Допустимо: "
+                + ", ".join(WORK_FORMAT_VALUES)
+            )
+        params.append(("work_format", normalized))
+
+    order_by = args.get("order_by")
+    if order_by:
+        order_by = str(order_by).strip()
+        if order_by not in ORDER_BY_VALUES:
+            raise ToolError(
+                "Недопустимое значение order_by. Допустимо: "
+                + ", ".join(ORDER_BY_VALUES)
+            )
+        if order_by != "relevance":
+            params.append(("order_by", order_by))
+
+    page = as_int(args.get("page"), "page", minimum=0) or 0
+    if page > 0:
+        params.append(("page", str(page)))
+
+    response = fetch(f"{BASE_URL}/search/vacancy", params=params)
+    soup = BeautifulSoup(response.text, "html.parser")
+
+    header = soup.select_one('[data-qa="vacancies-search-header"]')
+    header_text = clean_text(header.get_text(" ", strip=True)) if header else ""
+    cards = soup.select('[data-qa="vacancy-serp__vacancy"]')
+
+    found = parse_found(header_text)
+    if found is None:
+        if cards:
+            found = len(cards)
+        else:
+            raise ToolError(
+                "hh.ru вернул страницу без результатов поиска "
+                "(возможно, изменилась вёрстка или сработала защита)."
+            )
+
+    vacancies = [parse_search_card(card) for card in cards]
+    pages = math.ceil(found / PAGE_SIZE) if found else 0
+
+    return prune(
+        {
+            "query": text,
+            "found": found,
+            "page": page,
+            "pages": pages,
+            "count": len(vacancies),
+            "vacancies": vacancies,
+        }
+    )
+
+
+def parse_vacancy_id(value):
+    raw = str(value or "").strip()
+    if not raw:
+        raise ToolError("Не указан id или ссылка на вакансию.")
+    match = re.search(r"/vacancy/(\d+)", raw)
+    if match:
+        return match.group(1)
+    if raw.isdigit():
+        return raw
+    raise ToolError(
+        f"Не удалось распознать id вакансии из «{raw}». "
+        "Передайте числовой id или ссылку вида https://hh.ru/vacancy/123456."
+    )
+
+
+def find_job_posting(soup):
+    for tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = tag.string or tag.get_text()
+        if not raw:
+            continue
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            continue
+        candidates = []
+        if isinstance(data, dict):
+            candidates.append(data)
+            graph = data.get("@graph")
+            if isinstance(graph, list):
+                candidates.extend(graph)
+        elif isinstance(data, list):
+            candidates.extend(data)
+        for candidate in candidates:
+            if not isinstance(candidate, dict):
+                continue
+            type_value = candidate.get("@type")
+            if type_value == "JobPosting" or (
+                isinstance(type_value, list) and "JobPosting" in type_value
+            ):
+                return candidate
+    return None
+
+
+def select_text(soup, data_qa):
+    element = soup.select_one(f'[data-qa="{data_qa}"]')
+    if not element:
+        return ""
+    return clean_text(element.get_text(" ", strip=True))
+
+
+def strip_prefix(text, prefix):
+    if text.lower().startswith(prefix.lower()):
+        return text[len(prefix) :].strip(" :")
+    if ":" in text:
+        return text.split(":", 1)[1].strip()
+    return text
+
+
+VIEWERS_EXPERIMENT = "exp_58497_remove_viewers_badge"
+MAX_VIEWERS_RETRIES = 12
+
+
+def load_initial_state(soup):
+    template = soup.find("template", id="HH-Lux-InitialState")
+    if not template:
+        return None, ""
+    raw_state = template.get_text()
+    if not raw_state:
+        return None, ""
+    unescaped = html_lib.unescape(raw_state)
+    try:
+        data = json.loads(unescaped)
+    except ValueError:
+        data = None
+    return data if isinstance(data, dict) else None, unescaped
+
+
+def is_viewers_experiment_enabled(state):
+    if not isinstance(state, dict):
+        return False
+    experiments = state.get("experiments")
+    if not isinstance(experiments, dict):
+        return False
+    enabled = experiments.get("enabled")
+    if not isinstance(enabled, dict):
+        enabled = experiments
+    value = enabled.get(VIEWERS_EXPERIMENT)
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in ("experiment", "true", "enabled", "1")
+
+
+def extract_viewing_count(soup, vacancy_id=None, state=None, state_text=None):
+    if state is None and state_text is None:
+        state, state_text = load_initial_state(soup)
+    if isinstance(state, dict):
+        counters = state.get("vacancyOnlineUsersCounters")
+        if isinstance(counters, dict):
+            entry = counters.get(str(vacancy_id)) if vacancy_id else None
+            if entry is None and counters:
+                entry = next(iter(counters.values()))
+            if isinstance(entry, dict):
+                for key in ("includingCurrent", "excludingCurrent"):
+                    value = entry.get(key)
+                    if isinstance(value, bool):
+                        continue
+                    if isinstance(value, int):
+                        return value
+                    if isinstance(value, str) and value.isdigit():
+                        return int(value)
+    if state_text:
+        match = re.search(
+            r'"vacancyOnlineUsersCounters".{0,2000}?'
+            r'"(?:includingCurrent|excludingCurrent)"\s*:\s*(\d+)',
+            state_text,
+            re.DOTALL,
+        )
+        if match:
+            return int(match.group(1))
+
+    data_qa_candidates = (
+        "vacancy-view-count",
+        "vacancy-views-count",
+        "vacancy-viewed-count",
+        "vacancy-viewing-count",
+        "vacancy-viewers-count",
+        "vacancy-watchers-count",
+        "view-count",
+    )
+    for data_qa in data_qa_candidates:
+        element = soup.select_one(f'[data-qa="{data_qa}"]')
+        if not element:
+            continue
+        text = clean_text(element.get_text(" ", strip=True))
+        match = re.search(r"(\d[\d\s\u00a0]*)", text)
+        if match:
+            digits = re.sub(r"\D", "", match.group(1))
+            if digits:
+                return int(digits)
+
+    text = soup.get_text(" ", strip=True)
+    patterns = (
+        r"(\d[\d\s\u00a0]*)\s*человек[а-яё]*\s+(?:сейчас\s+)?(?:смотрят|просматривают)",
+        r"(?:смотрят|просматривают|смотрит|просматривает)\s+(?:эту\s+)?вакансию\s*[:\-–—]?\s*(\d[\d\s\u00a0]*)",
+        r"(?:смотрят|просматривают)\s+вакансию\s*[:\-–—]?\s*(\d[\d\s\u00a0]*)",
+        r"(?:сейчас\s+смотрят|просматривают)\s*[:\-–—]?\s*(\d[\d\s\u00a0]*)",
+        r"(\d[\d\s\u00a0]*)\s+(?:сейчас\s+)?смотрят",
+    )
+    for pattern in patterns:
+        match = re.search(pattern, text, re.IGNORECASE)
+        if not match:
+            continue
+        digits = re.sub(r"\D", "", match.group(1))
+        if digits:
+            return int(digits)
+    return None
+
+
+def fetch_vacancy_page(vacancy_id):
+    url = f"{BASE_URL}/vacancy/{vacancy_id}"
+    response = fetch(url)
+    soup = BeautifulSoup(response.text, "html.parser")
+    state, state_text = load_initial_state(soup)
+    viewing_count = extract_viewing_count(soup, vacancy_id, state, state_text)
+    if viewing_count is None and is_viewers_experiment_enabled(state):
+        for _ in range(MAX_VIEWERS_RETRIES):
+            SESSION.cookies.clear()
+            try:
+                retry_response = fetch(url)
+            except ToolError:
+                break
+            retry_soup = BeautifulSoup(retry_response.text, "html.parser")
+            retry_state, retry_state_text = load_initial_state(retry_soup)
+            retry_count = extract_viewing_count(
+                retry_soup, vacancy_id, retry_state, retry_state_text
+            )
+            if retry_count is not None:
+                soup = retry_soup
+                viewing_count = retry_count
+                break
+            if not is_viewers_experiment_enabled(retry_state):
+                soup = retry_soup
+                break
+    return soup, viewing_count
+
+
+def cache_get_vacancy(vacancy_id):
+    if CACHE_TTL <= 0:
+        return None
+    now = time.monotonic()
+    with CACHE_LOCK:
+        entry = VACANCY_CACHE.get(vacancy_id)
+        if not entry:
+            return None
+        saved_at, data = entry
+        if now - saved_at > CACHE_TTL:
+            VACANCY_CACHE.pop(vacancy_id, None)
+            return None
+        return copy.deepcopy(data)
+
+
+def cache_put_vacancy(vacancy_id, data):
+    if CACHE_TTL <= 0:
+        return
+    now = time.monotonic()
+    with CACHE_LOCK:
+        VACANCY_CACHE[vacancy_id] = (now, copy.deepcopy(data))
+        while len(VACANCY_CACHE) > CACHE_MAX_SIZE:
+            oldest = min(VACANCY_CACHE, key=lambda key: VACANCY_CACHE[key][0])
+            VACANCY_CACHE.pop(oldest, None)
+
+
+def get_vacancy(args):
+    vacancy_id = parse_vacancy_id(args.get("id") or args.get("url"))
+    cached = cache_get_vacancy(vacancy_id)
+    if cached is not None:
+        return cached
+    soup, viewing_count = fetch_vacancy_page(vacancy_id)
+    posting = find_job_posting(soup) or {}
+
+    title = select_text(soup, "vacancy-title") or clean_text(soup.h1.get_text(" ", strip=True) if soup.h1 else "") or clean_text(posting.get("title", ""))
+    if not title:
+        raise ToolError(
+            "Не удалось найти данные вакансии на странице hh.ru "
+            "(возможно, вакансия удалена, скрыта или изменилась вёрстка)."
+        )
+
+    salary = select_text(soup, "vacancy-salary")
+    salary_data = None
+    base_salary = posting.get("baseSalary")
+    if isinstance(base_salary, dict):
+        value = base_salary.get("value") or {}
+        if isinstance(value, dict):
+            salary_data = {
+                "from": value.get("minValue"),
+                "to": value.get("maxValue"),
+                "currency": base_salary.get("currency"),
+                "unit": value.get("unitText"),
+            }
+        else:
+            salary_data = {
+                "value": value,
+                "currency": base_salary.get("currency"),
+            }
+    if not salary and salary_data:
+        parts = []
+        if salary_data.get("from") is not None:
+            parts.append(f"от {salary_data['from']}")
+        if salary_data.get("to") is not None:
+            parts.append(f"до {salary_data['to']}")
+        if salary_data.get("currency"):
+            parts.append(str(salary_data["currency"]))
+        salary = " ".join(parts) or str(salary_data.get("value", "")).strip()
+
+    description = html_to_text(posting.get("description"))
+    if not description:
+        description_el = soup.select_one('[data-qa="vacancy-description"]')
+        if description_el:
+            description = html_to_text(str(description_el))
+
+    employer = select_text(soup, "vacancy-company-name")
+    if not employer:
+        org = posting.get("hiringOrganization") or {}
+        if isinstance(org, dict):
+            employer = clean_text(org.get("name", ""))
+
+    employer_id = None
+    for link in soup.select('a[href*="/employer/"]'):
+        match = re.search(r"/employer/(\d+)", link.get("href", ""))
+        if match:
+            employer_id = match.group(1)
+            break
+
+    location = select_text(soup, "vacancy-address-with-map") or select_text(
+        soup, "vacancy-view-raw-address"
+    )
+    if location:
+        location = re.sub(r"\s*,\s*", ", ", location)
+    else:
+        job_location = posting.get("jobLocation")
+        if isinstance(job_location, dict):
+            address = job_location.get("address") or {}
+            if isinstance(address, dict):
+                location = ", ".join(
+                    part
+                    for part in [
+                        clean_text(address.get("addressLocality", "")),
+                        clean_text(address.get("streetAddress", "")),
+                    ]
+                    if part
+                )
+
+    metro = []
+    for element in soup.select('[data-qa="address-metro-station-name"]'):
+        name = clean_text(element.get_text(" ", strip=True))
+        if name and name not in metro:
+            metro.append(name)
+
+    experience = select_text(soup, "vacancy-experience")
+
+    work_format = []
+    for element in soup.select('[data-qa="work-formats-text"]'):
+        text = clean_text(element.get_text(" ", strip=True))
+        value = strip_prefix(text, "Формат работы")
+        if value and value not in work_format:
+            work_format.append(value)
+
+    schedule = ""
+    schedule_el = soup.select_one('[data-qa="work-schedule-by-days-text"]')
+    if schedule_el:
+        schedule = strip_prefix(
+            clean_text(schedule_el.get_text(" ", strip=True)), "График"
+        )
+    if not schedule:
+        schedule = select_text(soup, "work-schedule-by-days-text")
+
+    working_hours = ""
+    hours_el = soup.select_one('[data-qa="working-hours-text"]')
+    if hours_el:
+        working_hours = strip_prefix(
+            clean_text(hours_el.get_text(" ", strip=True)), "Рабочие часы"
+        )
+
+    hiring_format = select_text(soup, "vacancy-hiring-formats")
+    if hiring_format:
+        hiring_format = re.sub(r"\s*:\s*", ": ", hiring_format)
+
+    skills = []
+    for element in soup.select('[data-qa="skills-element"]'):
+        skill = clean_text(element.get_text(" ", strip=True))
+        if skill and skill not in skills:
+            skills.append(skill)
+
+    employment_type = posting.get("employmentType")
+    if isinstance(employment_type, list):
+        employment_type = [str(item) for item in employment_type]
+
+    result = {
+        "id": vacancy_id,
+        "title": title,
+        "employer": employer,
+        "employer_id": employer_id,
+        "salary": salary,
+        "salary_data": salary_data,
+        "viewing_count": viewing_count,
+        "experience": experience,
+        "work_format": work_format,
+        "schedule": schedule,
+        "working_hours": working_hours,
+        "employment_type": employment_type,
+        "hiring_format": hiring_format,
+        "location": location,
+        "metro": metro,
+        "skills": skills,
+        "published_at": posting.get("datePosted"),
+        "valid_through": posting.get("validThrough"),
+        "url": f"{BASE_URL}/vacancy/{vacancy_id}",
+        "description": description,
+    }
+    result = prune(result)
+    cache_put_vacancy(vacancy_id, result)
+    return result
+
+
+def resolve_area(args):
+    query = clean_text(str(args.get("query") or ""))
+    if not query:
+        raise ToolError("Параметр «query» обязателен: укажите название города или региона.")
+    items = suggest_areas(query)
+    if not items:
+        raise ToolError(
+            f"Регион «{query}» не найден. Попробуйте другое название "
+            "или используйте числовой id региона hh.ru."
+        )
+    return prune({"query": query, "items": items})
+
+
+def list_filters(args=None):
+    return {
+        "area": (
+            "Можно передавать числовой id региона hh.ru или название "
+            "(например, «Москва»); для поиска id используйте resolve_area."
+        ),
+        "experience": EXPERIENCE_VALUES,
+        "employment": EMPLOYMENT_VALUES,
+        "schedule": SCHEDULE_VALUES,
+        "work_format": WORK_FORMAT_VALUES,
+        "order_by": ORDER_BY_VALUES,
+        "currency": CURRENCY_VALUES,
+    }
+
+
+TOOLS = [
+    {
+        "name": "search_vacancies",
+        "description": (
+            "Поиск вакансий на hh.ru. Возвращает количество найденных вакансий, "
+            "номер страницы и список вакансий с зарплатой, работодателем, "
+            "регионом, опытом и форматом работы."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "Поисковый запрос (например, «python разработчик»).",
+                },
+                "area": {
+                    "description": (
+                        "Регион: id hh.ru, название города/региона или список "
+                        "регионов (например, «Москва» или [\"Москва\", \"Самара\"])."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "integer"},
+                        {
+                            "type": "array",
+                            "items": {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+                        },
+                    ],
+                },
+                "salary": {
+                    "type": "integer",
+                    "description": "Минимальная зарплата в валюте currency.",
+                },
+                "currency": {
+                    "type": "string",
+                    "description": "Валюта зарплаты: RUB (по умолчанию), USD, EUR.",
+                },
+                "only_with_salary": {
+                    "type": "boolean",
+                    "description": "Только вакансии с указанной зарплатой.",
+                },
+                "experience": {
+                    "description": (
+                        "Опыт работы: noExperience, between1And3, between3And6, "
+                        "moreThan6 (строка или список)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "employment": {
+                    "description": (
+                        "Тип занятости: full, part, project, volunteer, probation "
+                        "(строка или список)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "schedule": {
+                    "description": (
+                        "График работы: fullDay, shift, flexible, remote, "
+                        "flyInFlyOut (строка или список)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "work_format": {
+                    "description": (
+                        "Формат работы: OFFICE, REMOTE, HYBRID (строка или список)."
+                    ),
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "array", "items": {"type": "string"}},
+                    ],
+                },
+                "order_by": {
+                    "type": "string",
+                    "description": (
+                        "Сортировка: relevance (по умолчанию), publication_time, "
+                        "salary_desc, salary_asc."
+                    ),
+                },
+                "page": {
+                    "type": "integer",
+                    "description": "Номер страницы результатов (с 0, по 20 вакансий).",
+                },
+            },
+            "required": ["text"],
+        },
+    },
+    {
+        "name": "get_vacancy",
+        "description": (
+            "Получить полную информацию о вакансии hh.ru по id или ссылке: "
+            "зарплата, работодатель, количество просматривающих вакансию, "
+            "формат работы, локация, навыки, описание."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "type": "string",
+                    "description": (
+                        "Числовой id вакансии или ссылка вида "
+                        "https://hh.ru/vacancy/123456."
+                    ),
+                }
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "resolve_area",
+        "description": (
+            "Найти id региона hh.ru по названию города или региона "
+            "для использования в фильтре area."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "Название города или региона (например, «Москва»).",
+                }
+            },
+            "required": ["query"],
+        },
+    },
+    {
+        "name": "list_filters",
+        "description": (
+            "Справочник допустимых значений фильтров поиска вакансий hh.ru "
+            "(опыт, занятость, график, формат работы, сортировка, валюта)."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+TOOL_HANDLERS = {
+    "search_vacancies": search_vacancies,
+    "get_vacancy": get_vacancy,
+    "resolve_area": resolve_area,
+    "list_filters": list_filters,
+}
+
+
+def call_tool(name, arguments):
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise ToolError(f"Неизвестный инструмент: {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ToolError("Аргументы инструмента должны быть объектом JSON.")
+    return handler(arguments)
+
+
+def handle_request(method, params):
+    if method == "initialize":
+        protocol_version = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "protocolVersion": protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "hh-ru", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments")
+        try:
+            result = call_tool(name, arguments)
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+            return {"content": [{"type": "text", "text": text}]}
+        except ToolError as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        except Exception as exc:  # noqa: BLE001 — не роняем MCP-сервер
+            print(f"[hh.ru mcp] internal error: {exc!r}", file=sys.stderr)
+            return {
+                "content": [
+                    {"type": "text", "text": f"Внутренняя ошибка MCP-сервера: {exc}"}
+                ],
+                "isError": True,
+            }
+    raise LookupError(method)
+
+
+def send_message(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            message = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        method = message.get("method")
+        if not method:
+            continue
+        message_id = message.get("id")
+        if message_id is None:
+            # Уведомления (например, notifications/initialized) ответа не требуют.
+            continue
+        params = message.get("params") or {}
+        try:
+            result = handle_request(method, params)
+            send_message({"jsonrpc": "2.0", "id": message_id, "result": result})
+        except LookupError:
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hh.ru mcp] request error: {exc!r}", file=sys.stderr)
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

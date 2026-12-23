@@ -1,0 +1,714 @@
+#!/usr/bin/env python3
+"""MCP-сервер Telegram-бота billy_milligan_remote_bot.
+
+Получает последние сообщения от единственного разрешённого пользователя
+и отправляет сообщения в его личный чат. Сообщения от всех остальных
+пользователей и из других чатов игнорируются.
+"""
+
+import json
+import os
+import sys
+from contextlib import contextmanager
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+
+import requests
+
+try:
+    import fcntl
+except ImportError:  # pragma: no cover — не-POSIX платформы
+    fcntl = None
+
+
+SERVER_DIR = Path(__file__).resolve().parent
+DEFAULT_API_BASE_URL = "https://api.telegram.org"
+DEFAULT_LIMIT = 100
+MAX_LIMIT = 100
+MAX_MESSAGE_LENGTH = 4096
+MAX_UPDATE_BATCHES = 20
+UPDATE_BATCH_SIZE = 100
+
+MEDIA_FIELDS = (
+    "photo",
+    "document",
+    "voice",
+    "audio",
+    "video",
+    "video_note",
+    "sticker",
+    "animation",
+    "contact",
+    "location",
+    "venue",
+    "poll",
+    "dice",
+    "invoice",
+    "story",
+)
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+load_dotenv(SERVER_DIR / ".env")
+
+
+class ToolError(Exception):
+    """Ошибка выполнения инструмента (возвращается клиенту как isError)."""
+
+
+@dataclass(frozen=True)
+class Config:
+    token: str
+    allowed_user_id: int
+    allowed_chat_id: int
+    api_base_url: str
+    timeout: float
+    poll_timeout: int
+    state_file: Path
+    messages_dir: Path
+
+
+def mask_token(text: str, token: str) -> str:
+    if token and text and token in text:
+        return text.replace(token, "***")
+    return text
+
+
+def parse_int_setting(raw: str, name: str) -> int:
+    try:
+        return int(raw)
+    except (TypeError, ValueError):
+        raise ToolError(f"Параметр {name} должен быть целым числом.")
+
+
+def read_env_number(name, default, cast, minimum=None, maximum=None):
+    raw = os.environ.get(name)
+    if raw is None or not str(raw).strip():
+        value = default
+    else:
+        try:
+            value = cast(str(raw).strip())
+        except ValueError:
+            raise ToolError(f"Параметр {name} должен быть числом.")
+    if minimum is not None and value < minimum:
+        raise ToolError(f"Параметр {name} должен быть не меньше {minimum:g}.")
+    if maximum is not None and value > maximum:
+        raise ToolError(f"Параметр {name} должен быть не больше {maximum:g}.")
+    return value
+
+
+def load_config() -> Config:
+    token = (os.environ.get("TELEGRAM_BOT_TOKEN") or "").strip()
+    if not token:
+        raise ToolError(
+            "Не задан TELEGRAM_BOT_TOKEN. Укажите токен бота в .env "
+            f"({SERVER_DIR / '.env'})."
+        )
+
+    user_raw = (os.environ.get("TELEGRAM_ALLOWED_USER_ID") or "").strip()
+    if not user_raw:
+        raise ToolError(
+            "Не задан TELEGRAM_ALLOWED_USER_ID. Укажите id разрешённого "
+            "пользователя Telegram в .env."
+        )
+    allowed_user_id = parse_int_setting(user_raw, "TELEGRAM_ALLOWED_USER_ID")
+    if allowed_user_id <= 0:
+        raise ToolError("Параметр TELEGRAM_ALLOWED_USER_ID должен быть положительным.")
+
+    chat_raw = (os.environ.get("TELEGRAM_ALLOWED_CHAT_ID") or "").strip()
+    if chat_raw:
+        allowed_chat_id = parse_int_setting(chat_raw, "TELEGRAM_ALLOWED_CHAT_ID")
+        if allowed_chat_id <= 0:
+            raise ToolError(
+                "Параметр TELEGRAM_ALLOWED_CHAT_ID должен быть положительным."
+            )
+    else:
+        allowed_chat_id = allowed_user_id
+
+    api_base_url = (
+        os.environ.get("TELEGRAM_API_BASE_URL") or DEFAULT_API_BASE_URL
+    ).strip().rstrip("/")
+    if not api_base_url.startswith(("http://", "https://")):
+        raise ToolError(
+            "Параметр TELEGRAM_API_BASE_URL должен начинаться с http:// или https://."
+        )
+
+    timeout = read_env_number(
+        "TELEGRAM_TIMEOUT", 30.0, float, minimum=0.1
+    )
+    poll_timeout = read_env_number(
+        "TELEGRAM_POLL_TIMEOUT", 0, int, minimum=0, maximum=50
+    )
+
+    state_raw = (os.environ.get("TELEGRAM_STATE_FILE") or "state.json").strip()
+    state_file = Path(state_raw)
+    if not state_file.is_absolute():
+        state_file = SERVER_DIR / state_file
+
+    return Config(
+        token=token,
+        allowed_user_id=allowed_user_id,
+        allowed_chat_id=allowed_chat_id,
+        api_base_url=api_base_url,
+        timeout=timeout,
+        poll_timeout=poll_timeout,
+        state_file=state_file,
+        messages_dir=SERVER_DIR / "messages",
+    )
+
+
+def api_call(cfg: Config, method: str, params=None):
+    url = f"{cfg.api_base_url}/bot{cfg.token}/{method}"
+    request_timeout = cfg.timeout
+    if method == "getUpdates":
+        request_timeout = cfg.timeout + cfg.poll_timeout
+    try:
+        response = requests.post(
+            url, json=params if params is not None else {}, timeout=request_timeout
+        )
+    except requests.Timeout:
+        raise ToolError(
+            f"Таймаут запроса к Telegram API ({request_timeout:g} с)."
+        )
+    except requests.RequestException as exc:
+        raise ToolError(
+            "Ошибка сети при запросе к Telegram API: "
+            + mask_token(str(exc), cfg.token)
+        )
+
+    payload = None
+    try:
+        payload = response.json()
+    except ValueError:
+        payload = None
+
+    if (
+        response.status_code == 200
+        and isinstance(payload, dict)
+        and payload.get("ok") is True
+    ):
+        return payload.get("result")
+
+    code = response.status_code
+    description = ""
+    retry_after = None
+    if isinstance(payload, dict):
+        error_code = payload.get("error_code")
+        if isinstance(error_code, int) and not isinstance(error_code, bool):
+            code = error_code
+        description = mask_token(str(payload.get("description") or ""), cfg.token)
+        parameters = payload.get("parameters")
+        if isinstance(parameters, dict):
+            retry_after = parameters.get("retry_after")
+
+    if code == 401:
+        raise ToolError(
+            "Telegram отклонил токен бота (HTTP 401). Проверьте TELEGRAM_BOT_TOKEN."
+        )
+    if code == 409:
+        detail = f": {description}" if description else ""
+        raise ToolError(
+            f"Конфликт Telegram getUpdates (HTTP 409){detail}. "
+            "Убедитесь, что у бота отключён webhook и updates не читает другой процесс."
+        )
+    if code == 429:
+        hint = ""
+        if isinstance(retry_after, (int, float)) and not isinstance(retry_after, bool):
+            hint = f" Повторите запрос примерно через {int(retry_after)} с."
+        raise ToolError(
+            "Telegram API ограничил частоту запросов (HTTP 429)." + hint
+        )
+
+    detail = f": {description}" if description else ""
+    raise ToolError(f"Telegram API вернул ошибку HTTP {code}{detail}.")
+
+
+def write_json_atomic(path: Path, data) -> None:
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with tmp_path.open("w", encoding="utf-8") as fh:
+            json.dump(data, fh, ensure_ascii=False, indent=2)
+            fh.write("\n")
+        os.replace(tmp_path, path)
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError as exc:
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise ToolError(f"Не удалось сохранить файл {path}: {exc}")
+
+
+def load_state(path: Path) -> dict:
+    if not path.is_file():
+        return {"next_offset": None}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ToolError(f"Не удалось прочитать файл состояния {path}: {exc}")
+    if not isinstance(data, dict):
+        raise ToolError(f"Файл состояния {path} повреждён: ожидался JSON-объект.")
+    next_offset = data.get("next_offset")
+    if next_offset is not None and (
+        not isinstance(next_offset, int) or isinstance(next_offset, bool)
+    ):
+        raise ToolError(
+            f"Файл состояния {path} повреждён: next_offset должен быть целым числом."
+        )
+    return {"next_offset": next_offset}
+
+
+def save_state(path: Path, state: dict) -> None:
+    write_json_atomic(path, {"next_offset": state.get("next_offset")})
+
+
+def message_path(messages_dir: Path, message_id: int) -> Path:
+    id_text = str(message_id)
+    chars = [
+        id_text[index] if index < len(id_text) else "_" for index in range(3)
+    ]
+    return messages_dir / chars[0] / chars[1] / chars[2] / f"{id_text}.json"
+
+
+def unix_to_iso(value) -> str:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return ""
+    try:
+        return datetime.fromtimestamp(value, timezone.utc).strftime(
+            "%Y-%m-%dT%H:%M:%SZ"
+        )
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def normalize_message(message: dict) -> dict:
+    message_id = message.get("message_id")
+    if not isinstance(message_id, int) or isinstance(message_id, bool) or message_id <= 0:
+        raise ValueError("Некорректный message_id")
+    raw_date = message.get("date")
+    if not isinstance(raw_date, int) or isinstance(raw_date, bool):
+        raw_date = 0
+
+    text = message.get("text")
+    if not isinstance(text, str):
+        text = message.get("caption")
+    if not isinstance(text, str):
+        text = ""
+
+    media_types = [
+        field for field in MEDIA_FIELDS if message.get(field) not in (None, "", [], {})
+    ]
+
+    sender = message.get("from") if isinstance(message.get("from"), dict) else {}
+    chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
+
+    record = {
+        "message_id": message_id,
+        "date": unix_to_iso(raw_date),
+        "timestamp": raw_date,
+        "chat_id": chat.get("id"),
+        "user_id": sender.get("id"),
+        "text": text,
+    }
+    if sender.get("username"):
+        record["username"] = sender.get("username")
+    if sender.get("first_name"):
+        record["first_name"] = sender.get("first_name")
+    if sender.get("last_name"):
+        record["last_name"] = sender.get("last_name")
+    if media_types:
+        record["media_types"] = media_types
+
+    reply_to = message.get("reply_to_message")
+    if isinstance(reply_to, dict):
+        reply_id = reply_to.get("message_id")
+        if isinstance(reply_id, int) and not isinstance(reply_id, bool):
+            record["reply_to_message_id"] = reply_id
+
+    return record
+
+
+def is_allowed_message(message, cfg: Config) -> bool:
+    if not isinstance(message, dict):
+        return False
+    sender = message.get("from")
+    chat = message.get("chat")
+    if not isinstance(sender, dict) or not isinstance(chat, dict):
+        return False
+    if sender.get("id") != cfg.allowed_user_id:
+        return False
+    if sender.get("is_bot"):
+        return False
+    if chat.get("id") != cfg.allowed_chat_id:
+        return False
+    if chat.get("type") != "private":
+        return False
+    message_id = message.get("message_id")
+    if (
+        not isinstance(message_id, int)
+        or isinstance(message_id, bool)
+        or message_id <= 0
+    ):
+        return False
+    return True
+
+
+@contextmanager
+def state_lock(state_file: Path):
+    """Сериализует доступ к getUpdates между несколькими процессами MCP.
+
+    Без блокировки два экземпляра сервера могут прочитать один и тот же offset:
+    один подтвердит updates и сдвинет offset, а второй не успеет сохранить
+    сообщения. Блокировка не даёт потерять таким образом входящие сообщения.
+    """
+    if fcntl is None:
+        yield
+        return
+    lock_path = state_file.with_name(f".{state_file.name}.lock")
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+        lock_fh = lock_path.open("a", encoding="utf-8")
+    except OSError:
+        yield
+        return
+    try:
+        fcntl.flock(lock_fh.fileno(), fcntl.LOCK_EX)
+        yield
+    finally:
+        try:
+            fcntl.flock(lock_fh.fileno(), fcntl.LOCK_UN)
+        finally:
+            lock_fh.close()
+
+
+def fetch_updates(cfg: Config, state: dict):
+    """Забирает updates и по мере обработки сохраняет сообщения и offset.
+
+    Сохранение выполняется после каждого полученного пакета и до следующего
+    вызова getUpdates: следующий вызов с новым offset подтверждает предыдущие
+    updates в Telegram, поэтому сохранять их нужно раньше, иначе при ошибке
+    на следующем пакете сообщения будут потеряны.
+    """
+    updates = []
+    offset = state.get("next_offset")
+    poll_timeout = cfg.poll_timeout
+
+    for batch_index in range(MAX_UPDATE_BATCHES):
+        params = {"timeout": poll_timeout, "limit": UPDATE_BATCH_SIZE}
+        if offset is not None:
+            params["offset"] = offset
+        batch = api_call(cfg, "getUpdates", params)
+        if not isinstance(batch, list):
+            raise ToolError("Telegram вернул некорректный ответ getUpdates.")
+        if not batch:
+            break
+        updates.extend(batch)
+
+        max_update_id = None
+        for update in batch:
+            if not isinstance(update, dict):
+                continue
+            update_id = update.get("update_id")
+            if isinstance(update_id, int) and not isinstance(update_id, bool):
+                if max_update_id is None or update_id > max_update_id:
+                    max_update_id = update_id
+
+        save_incoming_messages(batch, cfg)
+
+        if max_update_id is not None:
+            new_offset = max_update_id + 1
+            if new_offset != offset:
+                offset = new_offset
+                if state.get("next_offset") != offset:
+                    state["next_offset"] = offset
+                    save_state(cfg.state_file, state)
+
+        if len(batch) < UPDATE_BATCH_SIZE:
+            break
+        # Последующие пакеты забираем без long polling, чтобы не ждать впустую.
+        poll_timeout = 0
+        if batch_index + 1 >= MAX_UPDATE_BATCHES:
+            break
+
+    return updates
+
+
+def save_incoming_messages(updates, cfg: Config) -> None:
+    for update in updates:
+        if not isinstance(update, dict):
+            continue
+        message = update.get("message")
+        if not is_allowed_message(message, cfg):
+            # Сообщения от других пользователей и из других чатов не принимаем.
+            continue
+        try:
+            record = normalize_message(message)
+        except ValueError:
+            continue
+        path = message_path(cfg.messages_dir, record["message_id"])
+        if path.exists():
+            continue
+        write_json_atomic(path, record)
+
+
+def load_last_messages(messages_dir: Path, limit: int):
+    if not messages_dir.is_dir():
+        return []
+    records = []
+    for path in messages_dir.glob("*/*/*/*.json"):
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError) as exc:
+            print(f"[billy_milligan_remote_bot mcp] skip {path}: {exc!r}", file=sys.stderr)
+            continue
+        if not isinstance(data, dict):
+            continue
+        message_id = data.get("message_id")
+        timestamp = data.get("timestamp")
+        if not isinstance(message_id, int) or isinstance(message_id, bool):
+            continue
+        if not isinstance(timestamp, int) or isinstance(timestamp, bool):
+            timestamp = 0
+        records.append((timestamp, message_id, data))
+
+    records.sort(key=lambda item: (item[0], item[1]))
+    return [item[2] for item in records[-limit:]]
+
+
+def as_limit(value):
+    if value is None or value == "":
+        return DEFAULT_LIMIT
+    if isinstance(value, bool):
+        raise ToolError("Параметр «limit» должен быть целым числом.")
+    try:
+        limit = int(value)
+    except (TypeError, ValueError):
+        raise ToolError("Параметр «limit» должен быть целым числом.")
+    if limit < 1:
+        raise ToolError("Параметр «limit» должен быть не меньше 1.")
+    if limit > MAX_LIMIT:
+        raise ToolError(
+            f"Параметр «limit» должен быть не больше {MAX_LIMIT}."
+        )
+    return limit
+
+
+def get_last_messages(args):
+    cfg = load_config()
+    limit = as_limit(args.get("limit"))
+
+    with state_lock(cfg.state_file):
+        state = load_state(cfg.state_file)
+        fetch_updates(cfg, state)
+        messages = load_last_messages(cfg.messages_dir, limit)
+    return {
+        "chat_id": cfg.allowed_chat_id,
+        "user_id": cfg.allowed_user_id,
+        "limit": limit,
+        "count": len(messages),
+        "messages": messages,
+    }
+
+
+def utf16_length(text: str) -> int:
+    return len(text.encode("utf-16-le")) // 2
+
+
+def send_message(args):
+    cfg = load_config()
+    text = args.get("text")
+    if not isinstance(text, str) or not text.strip():
+        raise ToolError("Параметр «text» обязателен: укажите текст сообщения.")
+    if utf16_length(text) > MAX_MESSAGE_LENGTH:
+        raise ToolError(
+            f"Текст сообщения превышает лимит Telegram в {MAX_MESSAGE_LENGTH} символов."
+        )
+
+    result = api_call(
+        cfg,
+        "sendMessage",
+        {"chat_id": cfg.allowed_chat_id, "text": text},
+    )
+    if not isinstance(result, dict):
+        raise ToolError("Telegram вернул некорректный ответ sendMessage.")
+
+    return {
+        "chat_id": (result.get("chat") or {}).get("id", cfg.allowed_chat_id),
+        "message_id": result.get("message_id"),
+        "date": unix_to_iso(result.get("date")),
+        "text": result.get("text", text),
+    }
+
+
+TOOLS = [
+    {
+        "name": "get_last_messages",
+        "description": (
+            "Получить последние сообщения в личном чате от разрешённого "
+            "пользователя Telegram. Сообщения от других пользователей и из "
+            "других чатов игнорируются и не сохраняются."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "limit": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": MAX_LIMIT,
+                    "default": DEFAULT_LIMIT,
+                    "description": (
+                        f"Сколько последних сообщений вернуть (1..{MAX_LIMIT}, "
+                        f"по умолчанию {DEFAULT_LIMIT})."
+                    ),
+                }
+            },
+        },
+    },
+    {
+        "name": "send_message",
+        "description": (
+            "Отправить текстовое сообщение в личный чат с разрешённым "
+            "пользователем Telegram. Чат фиксирован в настройках сервера."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": (
+                        f"Текст сообщения (непустой, до {MAX_MESSAGE_LENGTH} символов)."
+                    ),
+                }
+            },
+            "required": ["text"],
+        },
+    },
+]
+
+TOOL_HANDLERS = {
+    "get_last_messages": get_last_messages,
+    "send_message": send_message,
+}
+
+
+def call_tool(name, arguments):
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise ToolError(f"Неизвестный инструмент: {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ToolError("Аргументы инструмента должны быть объектом JSON.")
+    return handler(arguments)
+
+
+def handle_request(method, params):
+    if method == "initialize":
+        protocol_version = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "protocolVersion": protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "billy-milligan-remote-bot", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments")
+        try:
+            result = call_tool(name, arguments)
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+            return {"content": [{"type": "text", "text": text}]}
+        except ToolError as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        except Exception as exc:  # noqa: BLE001 — не роняем MCP-сервер
+            print(
+                f"[billy_milligan_remote_bot mcp] internal error: {exc!r}",
+                file=sys.stderr,
+            )
+            return {
+                "content": [
+                    {"type": "text", "text": f"Внутренняя ошибка MCP-сервера: {exc}"}
+                ],
+                "isError": True,
+            }
+    raise LookupError(method)
+
+
+def send_response(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            message = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        method = message.get("method")
+        if not method:
+            continue
+        message_id = message.get("id")
+        if message_id is None:
+            # Уведомления (например, notifications/initialized) ответа не требуют.
+            continue
+        params = message.get("params") or {}
+        try:
+            result = handle_request(method, params)
+            send_response({"jsonrpc": "2.0", "id": message_id, "result": result})
+        except LookupError:
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(
+                f"[billy_milligan_remote_bot mcp] request error: {exc!r}",
+                file=sys.stderr,
+            )
+            send_response(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()

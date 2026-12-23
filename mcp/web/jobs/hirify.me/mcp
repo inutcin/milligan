@@ -1,0 +1,1335 @@
+#!/usr/bin/env python3
+"""MCP-сервер для поиска вакансий на hirify.me (публичные страницы сайта)."""
+
+import copy
+import json
+import math
+import os
+import re
+import sys
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import requests
+from bs4 import BeautifulSoup
+
+
+SERVER_DIR = Path(__file__).resolve().parent
+
+
+def load_dotenv(path: Path) -> None:
+    if not path.is_file():
+        return
+    try:
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            key, value = line.split("=", 1)
+            key = key.strip()
+            value = value.strip().strip("\"'")
+            if key and key not in os.environ:
+                os.environ[key] = value
+    except OSError:
+        pass
+
+
+load_dotenv(SERVER_DIR / ".env")
+
+DEFAULT_USER_AGENT = (
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+BASE_URL = os.environ.get("HIRIFY_BASE_URL", "https://hirify.me").rstrip("/")
+TIMEOUT = float(os.environ.get("HIRIFY_TIMEOUT", "30"))
+
+# Жёсткий лимит: не более 1 запроса в секунду, даже если в .env указано меньше.
+MIN_INTERVAL = 1.0
+try:
+    MIN_INTERVAL = max(MIN_INTERVAL, float(os.environ.get("HIRIFY_MIN_INTERVAL", "1.0")))
+except ValueError:
+    MIN_INTERVAL = 1.0
+try:
+    MAX_RETRIES = max(0, int(os.environ.get("HIRIFY_MAX_RETRIES", "2")))
+except ValueError:
+    MAX_RETRIES = 2
+try:
+    RETRY_DELAY = max(0.0, float(os.environ.get("HIRIFY_RETRY_DELAY", "5")))
+except ValueError:
+    RETRY_DELAY = 5.0
+try:
+    RETRY_MAX_DELAY = max(0.0, float(os.environ.get("HIRIFY_RETRY_MAX_DELAY", "60")))
+except ValueError:
+    RETRY_MAX_DELAY = 60.0
+try:
+    CACHE_TTL = max(0.0, float(os.environ.get("HIRIFY_CACHE_TTL", "3600")))
+except ValueError:
+    CACHE_TTL = 3600.0
+try:
+    CACHE_MAX_SIZE = max(1, int(os.environ.get("HIRIFY_CACHE_MAX_SIZE", "200")))
+except ValueError:
+    CACHE_MAX_SIZE = 200
+
+USER_AGENT = os.environ.get("HIRIFY_USER_AGENT", DEFAULT_USER_AGENT)
+
+SESSION = requests.Session()
+SESSION.headers.update(
+    {
+        "User-Agent": USER_AGENT,
+        "Accept": (
+            "text/html,application/xhtml+xml,application/xml;q=0.9,"
+            "image/avif,image/webp,*/*;q=0.8"
+        ),
+        "Accept-Language": "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7",
+    }
+)
+
+PAGE_SIZE = 15
+
+# Ключи фильтров, которые поддерживает публичный поиск hirify.me.
+FILTER_KEYS = (
+    "search",
+    "params",
+    "sort_by",
+    "period",
+    "grade",
+    "excluded_grade",
+    "specializations",
+    "excluded_specializations",
+    "skills",
+    "excluded_skills",
+    "main_stack",
+    "excluded_main_stack",
+    "skills_match_type",
+    "domains",
+    "excluded_domains",
+    "work_format",
+    "excluded_work_format",
+    "work_type",
+    "excluded_work_type",
+    "employee_type",
+    "company_type",
+    "excluded_company_type",
+    "company_title",
+    "english_level",
+    "excluded_english_level",
+    "vacancy_language",
+    "excluded_vacancy_language",
+    "languages",
+    "excluded_languages",
+    "known_languages",
+    "countries",
+    "excluded_countries",
+    "relocation",
+    "excluded_relocation",
+    "any_relocation",
+    "my_location",
+    "include_location_unknown",
+    "worldwide_remote",
+    "remote_regions",
+    "excluded_remote_regions",
+    "city",
+    "visa_sponsorship",
+    "hide_visa_required",
+    "salary_from",
+    "show_no_salary",
+    "currency",
+    "excluded_currency",
+    "sources",
+    "contact_types",
+    "excluded_contact_types",
+    "only_direct_contact",
+)
+FILTER_KEY_SET = set(FILTER_KEYS)
+
+COMMON_SEARCH_FILTERS = {
+    "params": "Где искать: например, title,company.",
+    "period": "Период публикации: day, week, month, year (без параметра — всё время).",
+    "sort_by": "Сортировка результатов, как на сайте hirify.me.",
+    "grade": "Грейд: trainee, junior, middle, senior, lead и т. п. (строка или список).",
+    "excluded_grade": "Исключить грейды (строка или список).",
+    "specializations": "Специализации Hirify (строка или список).",
+    "skills": "Навыки/технологии (строка или список).",
+    "excluded_skills": "Исключить навыки (строка или список).",
+    "main_stack": "Основной стек (строка или список).",
+    "work_format": "Формат работы: remote, onsite, hybrid (строка или список).",
+    "excluded_work_format": "Исключить форматы работы.",
+    "work_type": "Тип работы: fulltime, parttime, project (строка или список).",
+    "excluded_work_type": "Исключить типы работы.",
+    "countries": "Страны найма (строка или список).",
+    "excluded_countries": "Исключить страны найма.",
+    "my_location": "Где работает соискатель: страны или регионы.",
+    "worldwide_remote": "Только удалённая работа без ограничений по стране.",
+    "remote_regions": "Регионы для удалённой работы, например world.",
+    "excluded_remote_regions": "Исключить регионы удалённой работы.",
+    "city": "Город (строка или список).",
+    "relocation": "Релокация в указанные страны/регионы.",
+    "excluded_relocation": "Исключить релокацию.",
+    "any_relocation": "Любая релокация.",
+    "visa_sponsorship": "Виза от компании.",
+    "hide_visa_required": "Скрыть вакансии, требующие визу.",
+    "salary_from": "Минимальная зарплата в валюте currency.",
+    "show_no_salary": "Показывать вакансии без зарплаты.",
+    "currency": "Валюта зарплаты: RUB, USD, EUR, Crypto.",
+    "excluded_currency": "Исключить валюты.",
+    "english_level": "Уровень английского: a1, a2, b1, b2, c1, c2.",
+    "excluded_english_level": "Исключить уровни английского.",
+    "vacancy_language": "Язык вакансии: ru, en, ua.",
+    "excluded_vacancy_language": "Исключить языки вакансий.",
+    "sources": "Источники вакансий (строка или список).",
+    "only_direct_contact": "Только вакансии с прямым контактом.",
+}
+
+NUXT_SPECIAL = {
+    "Reactive",
+    "ShallowReactive",
+    "Ref",
+    "ShallowRef",
+    "EmptyRef",
+    "NuxtError",
+}
+
+ALL_FILTER_DESCRIPTIONS = {
+    **COMMON_SEARCH_FILTERS,
+    "search": "Поисковый запрос (параметр text).",
+    "excluded_main_stack": "Исключить основной стек.",
+    "skills_match_type": "Логика сопоставления навыков (OR/AND).",
+    "domains": "Индустрии/домены (строка или список).",
+    "excluded_domains": "Исключить индустрии/домены.",
+    "employee_type": "Тип занятости (employment, contract и т. п.).",
+    "company_type": "Тип компании (product_company, outsourcing_company и т. п.).",
+    "excluded_company_type": "Исключить тип компании.",
+    "company_title": "Название компании.",
+    "languages": "Языки (строка или список).",
+    "excluded_languages": "Исключить языки.",
+    "known_languages": "Известные языки.",
+    "include_location_unknown": (
+        "Включать вакансии без указанной географии (используется с my_location)."
+    ),
+    "contact_types": "Типы контактов (строка или список).",
+    "excluded_contact_types": "Исключить типы контактов.",
+}
+
+VACANCY_CACHE = {}
+
+RATE_LOCK = threading.Lock()
+LAST_REQUEST_AT = 0.0
+CACHE_LOCK = threading.Lock()
+
+
+class ToolError(Exception):
+    """Ошибка выполнения инструмента (возвращается клиенту как isError)."""
+
+
+def clean_text(value):
+    if value is None:
+        return ""
+    return re.sub(r"[\s\u00a0]+", " ", str(value)).strip()
+
+
+def prune(data):
+    """Убирает пустые значения из словаря/списка."""
+    if isinstance(data, dict):
+        result = {}
+        for key, value in data.items():
+            value = prune(value)
+            if value is None or value == "" or value == []:
+                continue
+            result[key] = value
+        return result
+    if isinstance(data, list):
+        return [prune(item) for item in data if item is not None and item != ""]
+    return data
+
+
+def html_to_text(html):
+    if not html:
+        return ""
+    soup = BeautifulSoup(str(html), "html.parser")
+    for br in soup.find_all("br"):
+        br.replace_with("\n")
+    for li in soup.find_all("li"):
+        li.insert_before("• ")
+    for tag in soup.find_all(
+        ["p", "div", "li", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol", "tr"]
+    ):
+        tag.insert_after("\n")
+    lines = [clean_text(line) for line in soup.get_text().splitlines()]
+    result = []
+    for line in lines:
+        if line:
+            result.append(line)
+        elif result and result[-1] != "":
+            result.append("")
+    return "\n".join(result).strip()
+
+
+def polite_get(url, params=None):
+    """Один запрос за раз: блокировка на время запроса и пауза не меньше MIN_INTERVAL."""
+    global LAST_REQUEST_AT
+    with RATE_LOCK:
+        wait = LAST_REQUEST_AT + MIN_INTERVAL - time.monotonic()
+        if wait > 0:
+            time.sleep(wait)
+        try:
+            return SESSION.get(url, params=params, timeout=TIMEOUT)
+        finally:
+            LAST_REQUEST_AT = time.monotonic()
+
+
+def parse_retry_after(response):
+    value = response.headers.get("Retry-After") if response is not None else None
+    if not value:
+        return None
+    try:
+        return max(0.0, float(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def retry_wait_seconds(attempt, response=None):
+    delay = RETRY_DELAY * (2 ** attempt)
+    retry_after = parse_retry_after(response)
+    if retry_after is not None:
+        delay = max(delay, retry_after)
+    if RETRY_MAX_DELAY > 0:
+        delay = min(delay, RETRY_MAX_DELAY)
+    return max(0.0, delay)
+
+
+def format_retry_hint(wait_seconds):
+    wait_seconds = max(0.0, wait_seconds)
+    retry_at = (datetime.now() + timedelta(seconds=wait_seconds)).strftime("%H:%M:%S")
+    return (
+        f"Повторите запрос примерно через {wait_seconds:g} с "
+        f"(после {retry_at})."
+    )
+
+
+def looks_like_challenge(response):
+    if "captcha" in response.url.lower():
+        return True
+    snippet = (response.text or "")[:10000].lower()
+    markers = (
+        "checking your browser",
+        "cf-chl",
+        "challenge-platform",
+        "attention required! | cloudflare",
+        "ddos-guard",
+    )
+    return any(marker in snippet for marker in markers)
+
+
+def fetch(url, params=None):
+    attempt = 0
+    while True:
+        try:
+            response = polite_get(url, params=params)
+        except requests.Timeout:
+            raise ToolError(f"Таймаут запроса к hirify.me ({TIMEOUT:g} с): {url}")
+        except requests.RequestException as exc:
+            raise ToolError(f"Ошибка сети при запросе к hirify.me: {exc}")
+
+        is_captcha = "captcha" in response.url.lower()
+        is_challenge = response.status_code in (403, 429, 503) or looks_like_challenge(
+            response
+        )
+        if is_captcha or is_challenge:
+            if attempt < MAX_RETRIES:
+                time.sleep(retry_wait_seconds(attempt, response))
+                attempt += 1
+                continue
+            wait_seconds = retry_wait_seconds(attempt, response)
+            hint = format_retry_hint(wait_seconds)
+            if is_captcha:
+                raise ToolError(
+                    "hirify.me запросил капчу; автоматический доступ временно ограничен. "
+                    + hint
+                )
+            raise ToolError(
+                f"hirify.me ограничил доступ (HTTP {response.status_code}). "
+                "Возможно, сработала антибот-защита. " + hint
+            )
+
+        if response.status_code == 404:
+            raise ToolError("Страница hirify.me не найдена (404).")
+        if response.status_code == 410:
+            raise ToolError("Вакансия удалена или больше не доступна (HTTP 410).")
+        if response.status_code >= 400:
+            raise ToolError(f"hirify.me вернул ошибку HTTP {response.status_code}.")
+        if not response.encoding or response.encoding.lower() == "iso-8859-1":
+            response.encoding = "utf-8"
+        return response
+
+
+def normalize_filter_value(value, key):
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (int, float)):
+        if isinstance(value, float) and value.is_integer():
+            value = int(value)
+        return str(value)
+    if isinstance(value, dict):
+        raise ToolError(f"Значение фильтра «{key}» должно быть строкой, числом, bool или списком.")
+    if isinstance(value, (list, tuple)):
+        parts = []
+        for item in value:
+            if isinstance(item, (list, tuple, dict)):
+                raise ToolError(
+                    f"Элементы списка фильтра «{key}» должны быть строками или числами."
+                )
+            part = normalize_filter_value(item, key)
+            if part is not None and part != "":
+                parts.append(part)
+        return ",".join(parts) if parts else None
+    text = clean_text(value)
+    return text or None
+
+
+def as_int(value, name, minimum=None):
+    if value is None or value == "":
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        raise ToolError(f"Параметр «{name}» должен быть целым числом.")
+    if minimum is not None and number < minimum:
+        raise ToolError(f"Параметр «{name}» должен быть не меньше {minimum}.")
+    return number
+
+
+def list_of_strings(value, preferred_key="name"):
+    if not isinstance(value, (list, tuple)):
+        return []
+    result = []
+    for item in value:
+        if isinstance(item, dict):
+            text = (
+                item.get(preferred_key)
+                or item.get("name")
+                or item.get("name_en")
+                or item.get("code")
+                or item.get("label")
+            )
+        elif isinstance(item, (str, int, float)):
+            text = item
+        else:
+            text = None
+        text = clean_text(text)
+        if text and text not in result:
+            result.append(text)
+    return result
+
+
+def is_masked_company(value):
+    text = clean_text(value)
+    if not text:
+        return True
+    low = text.lower()
+    if low in ("company hidden", "%hirify_global%", "%hidden%", "hirify global"):
+        return True
+    return text.startswith("%") and text.endswith("%")
+
+
+def _number_text(value):
+    try:
+        number = float(value)
+        if number.is_integer():
+            number = int(number)
+        return f"{number:,}".replace(",", " ")
+    except (TypeError, ValueError):
+        return clean_text(value)
+
+
+def format_salary(salary):
+    if salary is None:
+        return None
+    if not isinstance(salary, dict):
+        return clean_text(salary) or None
+    low = salary.get("min")
+    high = salary.get("max")
+    currency = clean_text(salary.get("currency"))
+    parts = []
+    if low is not None and low != "" and high is not None and high != "":
+        parts.append(f"{_number_text(low)} – {_number_text(high)}")
+    elif low is not None and low != "":
+        parts.append(f"от {_number_text(low)}")
+    elif high is not None and high != "":
+        parts.append(f"до {_number_text(high)}")
+    if not parts:
+        return None
+    text = parts[0]
+    if currency:
+        text += f" {currency}"
+    period = clean_text(salary.get("salary_period"))
+    if period and period != "month":
+        text += f" ({period})"
+    return text
+
+
+def normalize_salary_data(salary):
+    if not isinstance(salary, dict):
+        return None
+    return prune(
+        {
+            "currency": clean_text(salary.get("currency")),
+            "min": salary.get("min"),
+            "max": salary.get("max"),
+            "salary_period": clean_text(salary.get("salary_period")),
+            "salary_in_usd": salary.get("salary_in_usd"),
+        }
+    )
+
+
+def salary_from_posting(posting):
+    base = posting.get("baseSalary") if isinstance(posting, dict) else None
+    if not isinstance(base, dict):
+        return None
+    value = base.get("value")
+    if isinstance(value, dict):
+        return prune(
+            {
+                "currency": base.get("currency"),
+                "min": value.get("minValue"),
+                "max": value.get("maxValue"),
+                "salary_period": clean_text(value.get("unitText")).lower(),
+            }
+        )
+    if value is not None:
+        return prune({"currency": base.get("currency"), "min": value})
+    return None
+
+
+class NuxtPayload:
+    """Разбор массива __NUXT_DATA__ (devalue): значения ссылаются на индексы."""
+
+    def __init__(self, data):
+        self.data = data
+        self.cache = {}
+        self.visiting = set()
+
+    def resolve(self, index, depth=0):
+        if index is None or isinstance(index, bool):
+            return index
+        if not isinstance(index, int):
+            return index
+        if index < 0 or index >= len(self.data):
+            return index
+        if index in self.cache:
+            return self.cache[index]
+        if index in self.visiting or depth > 40:
+            return None
+
+        raw = self.data[index]
+        if isinstance(raw, dict):
+            self.visiting.add(index)
+            result = {
+                key: self.resolve(value, depth + 1) for key, value in raw.items()
+            }
+            self.visiting.discard(index)
+        elif isinstance(raw, list):
+            if raw and isinstance(raw[0], str) and raw[0] in NUXT_SPECIAL:
+                tag = raw[0]
+                if tag in ("EmptyRef", "NuxtError"):
+                    result = None
+                else:
+                    result = self.resolve(raw[1], depth + 1) if len(raw) > 1 else None
+            else:
+                self.visiting.add(index)
+                result = [self.resolve(item, depth + 1) for item in raw]
+                self.visiting.discard(index)
+        else:
+            result = raw
+
+        self.cache[index] = result
+        return result
+
+
+def load_nuxt_payload(soup):
+    script = soup.find("script", id="__NUXT_DATA__")
+    if not script:
+        return None
+    raw = script.string or script.get_text()
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(data, list):
+        return None
+    return NuxtPayload(data)
+
+
+def find_nuxt_paginator(payload):
+    best = None
+    required = {"current_page", "last_page", "total", "data"}
+    for index, raw in enumerate(payload.data):
+        if not isinstance(raw, dict) or not required.issubset(raw):
+            continue
+        resolved = payload.resolve(index)
+        if not isinstance(resolved, dict):
+            continue
+        cards = resolved.get("data")
+        if not isinstance(cards, list):
+            continue
+        if cards:
+            valid = any(
+                isinstance(card, dict)
+                and card.get("slug")
+                and card.get("title")
+                for card in cards[:20]
+            )
+            if not valid:
+                continue
+        score = len(cards)
+        if cards and isinstance(cards[0], dict) and cards[0].get("slug"):
+            score += 1000
+        if "per_page" in raw:
+            score += 10
+        if best is None or score > best[0]:
+            best = (score, resolved)
+    return best[1] if best else None
+
+
+def find_nuxt_vacancy(payload, vacancy_id=None):
+    best = None
+    for index, raw in enumerate(payload.data):
+        if not isinstance(raw, dict):
+            continue
+        if not {"slug", "title"}.issubset(raw):
+            continue
+        if not ({"text", "tldr", "company_title"} & set(raw)):
+            continue
+        resolved = payload.resolve(index)
+        if not isinstance(resolved, dict):
+            continue
+        if not resolved.get("slug") or not resolved.get("title"):
+            continue
+        score = len(resolved)
+        if vacancy_id is not None and str(resolved.get("id")) == str(vacancy_id):
+            score += 5000
+        if resolved.get("text"):
+            score += 500
+        if resolved.get("company_title"):
+            score += 100
+        if best is None or score > best[0]:
+            best = (score, resolved)
+    return best[1] if best else None
+
+
+def find_job_posting(soup):
+    candidates = []
+
+    def collect(data):
+        if isinstance(data, dict):
+            candidates.append(data)
+            graph = data.get("@graph")
+            if isinstance(graph, list):
+                candidates.extend(graph)
+        elif isinstance(data, list):
+            candidates.extend(data)
+
+    for tag in soup.find_all("script", attrs={"type": "application/ld+json"}):
+        raw = tag.string or tag.get_text()
+        if not raw:
+            continue
+        try:
+            collect(json.loads(raw))
+        except ValueError:
+            continue
+
+    for candidate in candidates:
+        if not isinstance(candidate, dict):
+            continue
+        type_value = candidate.get("@type")
+        if type_value == "JobPosting" or (
+            isinstance(type_value, list) and "JobPosting" in type_value
+        ):
+            return candidate
+    return None
+
+
+def normalize_card(card):
+    if not isinstance(card, dict):
+        return None
+    slug = clean_text(card.get("slug"))
+    vacancy_id = card.get("id")
+    if vacancy_id is None and slug:
+        match = re.match(r"^(\d+)", slug)
+        if match:
+            vacancy_id = match.group(1)
+    if vacancy_id is not None:
+        try:
+            vacancy_id = int(vacancy_id)
+        except (TypeError, ValueError):
+            pass
+
+    company_title = card.get("company_title")
+    masked = is_masked_company(company_title)
+    item = {
+        "id": vacancy_id,
+        "title": clean_text(card.get("title")),
+        "company": None if masked else clean_text(company_title),
+        "company_hidden": True if masked else None,
+        "salary": format_salary(card.get("salary")),
+        "grades": list_of_strings(card.get("grades")),
+        "work_format": list_of_strings(card.get("work_format")),
+        "work_type": clean_text(card.get("work_type")),
+        "remote_type": clean_text(card.get("remote_type")),
+        "remote_restrictions": list_of_strings(card.get("remote_restrictions")),
+        "regions": list_of_strings(card.get("regions")),
+        "cities": list_of_strings(card.get("cities")),
+        "skills": list_of_strings(card.get("tags")),
+        "main_stack": list_of_strings(card.get("main_stack")),
+        "english_level": clean_text(card.get("english_level")),
+        "vacancy_language": clean_text(card.get("vacancy_language")),
+        "source": clean_text(card.get("source")),
+        "source_secondary": clean_text(card.get("source_secondary")),
+        "published_at": card.get("created_at"),
+        "updated_at": card.get("updated_at"),
+        "url": f"{BASE_URL}/jobs/{slug}" if slug else None,
+    }
+    return prune(item)
+
+
+def parse_count(soup):
+    element = soup.select_one(".fc-count")
+    if not element:
+        return None
+    text = clean_text(element.get_text(" ", strip=True)).lower()
+    match = re.search(r"([\d\s\u00a0]+)\s*вакан", text)
+    if not match:
+        match = re.search(r"([\d\s\u00a0]+)\s*jobs", text)
+    if not match:
+        return None
+    digits = re.sub(r"\D", "", match.group(1))
+    return int(digits) if digits else None
+
+
+def parse_search_card_dom(card):
+    vacancy_id = card.get("data-vacancy-id")
+    link = card.select_one("a.vacancy-card-link") or card.select_one(
+        'a[href^="/jobs/"]'
+    )
+    href = link.get("href") if link else None
+    slug = None
+    if href:
+        match = re.search(r"/jobs/([^/?#]+)", href)
+        if match:
+            slug = match.group(1)
+    if not vacancy_id and slug:
+        match = re.match(r"^(\d+)", slug)
+        if match:
+            vacancy_id = match.group(1)
+
+    title_el = card.select_one(".title") or card.select_one("h3")
+    company_el = card.select_one(".company")
+    company = clean_text(company_el.get_text(" ", strip=True)) if company_el else ""
+    masked = is_masked_company(company)
+
+    common_tags = []
+    for element in card.select(".common-tags .tag"):
+        text = clean_text(element.get_text(" ", strip=True))
+        if text and text not in common_tags:
+            common_tags.append(text)
+
+    skills = []
+    for element in card.select(".vacancy-tags .tag"):
+        if "more-tags" in (element.get("class") or []):
+            continue
+        text = clean_text(element.get_text(" ", strip=True))
+        if text and text not in skills:
+            skills.append(text)
+
+    date_el = card.select_one(".date-full") or card.select_one(".date")
+    published = clean_text(date_el.get_text(" ", strip=True)) if date_el else ""
+
+    work_format = []
+    work_type = ""
+    grades = []
+    regions = []
+    known_formats = ("remote", "onsite", "hybrid", "office")
+    known_types = ("fulltime", "parttime", "project")
+    for tag in common_tags:
+        low = tag.lower()
+        if low.startswith(known_formats) or "(remote" in low:
+            matched_format = next(
+                (fmt for fmt in known_formats if low.startswith(fmt)),
+                "remote" if "(remote" in low else tag,
+            )
+            work_format.append(matched_format)
+        elif low in known_types:
+            work_type = tag
+        elif low in (
+            "trainee",
+            "junior",
+            "middle",
+            "senior",
+            "lead",
+            "head",
+            "director",
+            "c-level",
+        ):
+            grades.append(tag)
+        elif not low.startswith("fulltime") and not low.startswith("parttime"):
+            regions.append(tag)
+
+    item = {
+        "id": vacancy_id,
+        "title": clean_text(title_el.get_text(" ", strip=True)) if title_el else "",
+        "company": None if masked else company,
+        "company_hidden": True if masked else None,
+        "work_format": work_format,
+        "work_type": work_type,
+        "regions": regions,
+        "grades": grades,
+        "skills": skills,
+        "published_at": published,
+        "url": f"{BASE_URL}/jobs/{slug}" if slug else (
+            f"{BASE_URL}/jobs/{vacancy_id}" if vacancy_id else None
+        ),
+    }
+    return prune(item)
+
+
+def search_vacancies(args):
+    filters = {}
+    raw_filters = args.get("filters")
+    if raw_filters is not None:
+        if not isinstance(raw_filters, dict):
+            raise ToolError("Параметр «filters» должен быть объектом JSON.")
+        for key, value in raw_filters.items():
+            if key not in FILTER_KEY_SET:
+                raise ToolError(
+                    f"Неизвестный фильтр «{key}». Доступные ключи: "
+                    + ", ".join(FILTER_KEYS)
+                )
+            normalized = normalize_filter_value(value, key)
+            if normalized is not None:
+                filters[key] = normalized
+
+    # Дополнительные ключи фильтров можно передавать и на верхнем уровне.
+    ignored = {"text", "page", "filters"}
+    for key, value in args.items():
+        if key in ignored:
+            continue
+        if key not in FILTER_KEY_SET:
+            raise ToolError(
+                f"Неизвестный параметр «{key}». Используйте text, page, filters "
+                "или документированные фильтры hirify.me."
+            )
+        normalized = normalize_filter_value(value, key)
+        if normalized is not None:
+            filters[key] = normalized
+
+    text = args.get("text")
+    if text is not None:
+        text = clean_text(text)
+        if text:
+            if filters.get("search") and filters["search"] != text:
+                raise ToolError(
+                    "Параметр «text» и filters.search заданы одновременно с разными значениями."
+                )
+            filters["search"] = text
+
+    if "period" in filters and filters["period"] not in (
+        "day",
+        "week",
+        "month",
+        "year",
+        "all",
+    ):
+        raise ToolError(
+            "Недопустимое значение period. Допустимо: day, week, month, year, all."
+        )
+
+    if not filters:
+        raise ToolError(
+            "Укажите параметр «text» или хотя бы один фильтр (например, grade или work_format)."
+        )
+
+    page = as_int(args.get("page"), "page", minimum=1) or 1
+
+    params = []
+    for key in FILTER_KEYS:
+        if key in filters:
+            params.append((key, filters[key]))
+    if page > 1:
+        params.append(("page", str(page)))
+
+    response = fetch(f"{BASE_URL}/", params=params)
+    soup = BeautifulSoup(response.text, "html.parser")
+    payload = load_nuxt_payload(soup)
+
+    paginator = find_nuxt_paginator(payload) if payload else None
+    if paginator is not None:
+        cards = paginator.get("data")
+        if not isinstance(cards, list):
+            cards = []
+        vacancies = [normalize_card(card) for card in cards]
+        vacancies = [item for item in vacancies if item]
+        found = paginator.get("total")
+        try:
+            found = int(found)
+        except (TypeError, ValueError):
+            found = len(vacancies)
+        try:
+            current_page = int(paginator.get("current_page") or page)
+        except (TypeError, ValueError):
+            current_page = page
+        try:
+            pages = int(paginator.get("last_page") or 0)
+        except (TypeError, ValueError):
+            pages = 0
+        if found == 0:
+            pages = 0
+        elif pages <= 0:
+            pages = math.ceil(found / PAGE_SIZE)
+    else:
+        dom_cards = soup.select(".vacancy-card[data-vacancy-id]")
+        found = parse_count(soup)
+        if found is None:
+            if dom_cards:
+                found = len(dom_cards)
+            else:
+                raise ToolError(
+                    "hirify.me вернул страницу без результатов поиска "
+                    "(возможно, изменилась вёрстка или сработала защита)."
+                )
+        vacancies = [parse_search_card_dom(card) for card in dom_cards]
+        vacancies = [item for item in vacancies if item]
+        current_page = page
+        pages = math.ceil(found / PAGE_SIZE) if found else 0
+
+    query = filters.get("search")
+    return prune(
+        {
+            "query": query,
+            "found": found,
+            "page": current_page,
+            "pages": pages,
+            "count": len(vacancies),
+            "vacancies": vacancies,
+        }
+    )
+
+
+def parse_vacancy_id(value):
+    raw = str(value or "").strip()
+    if not raw:
+        raise ToolError("Не указан id или ссылка на вакансию.")
+    if raw.isdigit():
+        return raw
+    match = re.search(r"/jobs/(\d+)", raw)
+    if match:
+        return match.group(1)
+    match = re.match(r"^(\d+)(?:-|$)", raw)
+    if match:
+        return match.group(1)
+    raise ToolError(
+        f"Не удалось распознать id вакансии из «{raw}». "
+        "Передайте числовой id или ссылку вида "
+        "https://hirify.me/jobs/1638948-ml-developer-search-personalization."
+    )
+
+
+def select_text(soup, selectors):
+    for selector in selectors:
+        element = soup.select_one(selector)
+        if element:
+            text = clean_text(element.get_text(" ", strip=True))
+            if text:
+                return text
+    return ""
+
+
+def parse_detail_dom(soup):
+    title = select_text(soup, ["h1"])
+    company = select_text(soup, [".company-name", ".company-link"])
+    skills = [
+        clean_text(element.get_text(" ", strip=True))
+        for element in soup.select(".vacancy-detail-tags .tag")
+    ]
+    skills = [skill for skill in skills if skill]
+    return {
+        "title": title,
+        "company": company,
+        "skills": skills,
+    }
+
+
+def cache_get_vacancy(vacancy_id):
+    if CACHE_TTL <= 0:
+        return None
+    now = time.monotonic()
+    with CACHE_LOCK:
+        entry = VACANCY_CACHE.get(vacancy_id)
+        if not entry:
+            return None
+        saved_at, data = entry
+        if now - saved_at > CACHE_TTL:
+            VACANCY_CACHE.pop(vacancy_id, None)
+            return None
+        return copy.deepcopy(data)
+
+
+def cache_put_vacancy(vacancy_id, data):
+    if CACHE_TTL <= 0:
+        return
+    now = time.monotonic()
+    with CACHE_LOCK:
+        VACANCY_CACHE[vacancy_id] = (now, copy.deepcopy(data))
+        while len(VACANCY_CACHE) > CACHE_MAX_SIZE:
+            oldest = min(VACANCY_CACHE, key=lambda key: VACANCY_CACHE[key][0])
+            VACANCY_CACHE.pop(oldest, None)
+
+
+def get_vacancy(args):
+    vacancy_id = parse_vacancy_id(args.get("id") or args.get("url"))
+    cached = cache_get_vacancy(vacancy_id)
+    if cached is not None:
+        return cached
+
+    response = fetch(f"{BASE_URL}/jobs/{vacancy_id}")
+    soup = BeautifulSoup(response.text, "html.parser")
+    payload = load_nuxt_payload(soup)
+    raw = find_nuxt_vacancy(payload, vacancy_id) if payload else None
+    posting = find_job_posting(soup) or {}
+    dom = parse_detail_dom(soup)
+
+    title = clean_text(
+        (raw or {}).get("title")
+        or posting.get("title")
+        or dom.get("title")
+    )
+    if not title:
+        raise ToolError(
+            "Не удалось найти данные вакансии на странице hirify.me "
+            "(возможно, вакансия удалена, скрыта или изменилась вёрстка)."
+        )
+
+    company_title = (raw or {}).get("company_title")
+    if not company_title:
+        org = posting.get("hiringOrganization")
+        if isinstance(org, dict):
+            company_title = org.get("name")
+    if not company_title:
+        company_title = dom.get("company")
+    masked = is_masked_company(company_title)
+
+    salary_raw = (raw or {}).get("salary")
+    if not isinstance(salary_raw, dict):
+        salary_raw = salary_from_posting(posting)
+    salary_text = format_salary(salary_raw)
+
+    description_html = (raw or {}).get("text") or posting.get("description")
+    description = html_to_text(description_html)
+
+    regions = list_of_strings((raw or {}).get("regions"))
+    if not regions:
+        regions = list_of_strings(posting.get("applicantLocationRequirements"))
+
+    skills = list_of_strings((raw or {}).get("tags"))
+    if not skills:
+        skills = dom.get("skills") or []
+
+    slug = clean_text((raw or {}).get("slug"))
+    url = f"{BASE_URL}/jobs/{slug}" if slug else f"{BASE_URL}/jobs/{vacancy_id}"
+
+    result = {
+        "id": int(vacancy_id) if str(vacancy_id).isdigit() else vacancy_id,
+        "title": title,
+        "company": None if masked else clean_text(company_title),
+        "company_hidden": True if masked else None,
+        "salary": salary_text,
+        "salary_data": normalize_salary_data(salary_raw),
+        "work_format": list_of_strings((raw or {}).get("work_format")),
+        "remote_type": clean_text((raw or {}).get("remote_type")),
+        "remote_restrictions": list_of_strings(
+            (raw or {}).get("remote_restrictions")
+        ),
+        "work_type": clean_text((raw or {}).get("work_type")),
+        "grades": list_of_strings((raw or {}).get("grades")),
+        "employee_type": list_of_strings((raw or {}).get("employee_type")),
+        "company_type": clean_text((raw or {}).get("company_type")),
+        "regions": regions,
+        "cities": list_of_strings((raw or {}).get("cities")),
+        "skills": skills,
+        "main_stack": list_of_strings((raw or {}).get("main_stack")),
+        "english_level": clean_text((raw or {}).get("english_level")),
+        "vacancy_language": clean_text((raw or {}).get("vacancy_language")),
+        "source": clean_text((raw or {}).get("source")),
+        "source_secondary": clean_text((raw or {}).get("source_secondary")),
+        "published_at": (raw or {}).get("created_at") or posting.get("datePosted"),
+        "updated_at": (raw or {}).get("updated_at"),
+        "valid_through": (raw or {}).get("valid_through")
+        or posting.get("validThrough"),
+        "url": url,
+        "summary": clean_text((raw or {}).get("tldr")),
+        "description": description,
+    }
+    result = prune(result)
+    cache_put_vacancy(vacancy_id, result)
+    return result
+
+
+def list_filters(args=None):
+    return {
+        "site": BASE_URL,
+        "guide_url": f"{BASE_URL}/blog/filter-guide",
+        "notes": [
+            "Параметр text уходит в поисковый фильтр search.",
+            "Фильтры можно передавать на верхнем уровне или внутри объекта filters.",
+            "Списки передаются через запятую (например, grade=middle,senior).",
+            "Страницы нумеруются с 1; сайт отдаёт 15 карточек на страницу.",
+            "Для географии используйте countries, excluded_countries, my_location, "
+            "worldwide_remote, remote_regions, city и relocation — отдельный "
+            "resolve_area в Hirify не нужен.",
+        ],
+        "common_filters": COMMON_SEARCH_FILTERS,
+        "filters": {
+            key: ALL_FILTER_DESCRIPTIONS.get(key, "") for key in FILTER_KEYS
+        },
+        "all_filter_keys": list(FILTER_KEYS),
+        "common_values": {
+            "period": {
+                "day": "за день",
+                "week": "за неделю",
+                "month": "за месяц",
+                "year": "за год",
+                "all": "за всё время (значение по умолчанию)",
+            },
+            "work_format": ["remote", "onsite", "hybrid"],
+            "work_type": ["fulltime", "parttime", "project"],
+            "grade": [
+                "trainee",
+                "junior",
+                "middle",
+                "senior",
+                "lead",
+                "head",
+                "director",
+                "c_level",
+            ],
+            "english_level": ["a1", "a2", "b1", "b2", "c1", "c2"],
+            "vacancy_language": ["ru", "en", "ua"],
+            "currency": ["RUB", "USD", "EUR", "Crypto"],
+        },
+        "geography": {
+            "where_from": "my_location",
+            "global_remote": "worldwide_remote",
+            "job_country": "countries / excluded_countries",
+            "remote_regions": "remote_regions / excluded_remote_regions",
+            "city": "city",
+            "relocation": "relocation / excluded_relocation / any_relocation",
+            "visa": "visa_sponsorship / hide_visa_required",
+        },
+        "pagination": {
+            "page": "с 1",
+            "page_size": PAGE_SIZE,
+            "note": "Параметр per_page сайтом не поддерживается.",
+        },
+    }
+
+
+def _filter_schema():
+    scalar_or_list = {
+        "anyOf": [
+            {"type": "string"},
+            {"type": "integer"},
+            {"type": "number"},
+            {"type": "boolean"},
+            {
+                "type": "array",
+                "items": {
+                    "anyOf": [
+                        {"type": "string"},
+                        {"type": "integer"},
+                        {"type": "number"},
+                    ]
+                },
+            },
+        ]
+    }
+    properties = {}
+    for key, description in COMMON_SEARCH_FILTERS.items():
+        prop = dict(scalar_or_list)
+        prop["description"] = description
+        properties[key] = prop
+    return properties
+
+
+TOOLS = [
+    {
+        "name": "search_vacancies",
+        "description": (
+            "Поиск вакансий на hirify.me. Возвращает общее количество найденных "
+            "вакансий, номер страницы и список вакансий с зарплатой, компанией, "
+            "грейдом, форматом работы, регионом, навыками и ссылкой."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": (
+                        "Поисковый запрос (например, «python разработчик» или "
+                        "«backend -java»). Уходит в фильтр search."
+                    ),
+                },
+                "page": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "description": "Номер страницы результатов (с 1, по 15 вакансий).",
+                },
+                **_filter_schema(),
+                "filters": {
+                    "type": "object",
+                    "description": (
+                        "Дополнительные фильтры hirify.me одним объектом. "
+                        "Поддерживаются ключи: "
+                        + ", ".join(FILTER_KEYS)
+                        + "."
+                    ),
+                    "additionalProperties": True,
+                },
+            },
+        },
+    },
+    {
+        "name": "get_vacancy",
+        "description": (
+            "Получить полную информацию о вакансии hirify.me по id или ссылке: "
+            "зарплата, компания, формат и тип работы, грейд, регионы, навыки, "
+            "даты публикации и описание без HTML."
+        ),
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "id": {
+                    "anyOf": [{"type": "string"}, {"type": "integer"}],
+                    "description": (
+                        "Числовой id вакансии или ссылка вида "
+                        "https://hirify.me/jobs/1638948-ml-developer-search-personalization."
+                    ),
+                }
+            },
+            "required": ["id"],
+        },
+    },
+    {
+        "name": "list_filters",
+        "description": (
+            "Справочник фильтров поиска вакансий hirify.me: доступные ключи, "
+            "частые значения, география и правила пагинации."
+        ),
+        "inputSchema": {"type": "object", "properties": {}},
+    },
+]
+
+TOOL_HANDLERS = {
+    "search_vacancies": search_vacancies,
+    "get_vacancy": get_vacancy,
+    "list_filters": list_filters,
+}
+
+
+def call_tool(name, arguments):
+    handler = TOOL_HANDLERS.get(name)
+    if handler is None:
+        raise ToolError(f"Неизвестный инструмент: {name}")
+    if arguments is None:
+        arguments = {}
+    if not isinstance(arguments, dict):
+        raise ToolError("Аргументы инструмента должны быть объектом JSON.")
+    return handler(arguments)
+
+
+def handle_request(method, params):
+    if method == "initialize":
+        protocol_version = params.get("protocolVersion") or "2024-11-05"
+        return {
+            "protocolVersion": protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "hirify-me", "version": "1.0.0"},
+        }
+    if method == "ping":
+        return {}
+    if method == "tools/list":
+        return {"tools": TOOLS}
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments")
+        try:
+            result = call_tool(name, arguments)
+            text = json.dumps(result, ensure_ascii=False, indent=2)
+            return {"content": [{"type": "text", "text": text}]}
+        except ToolError as exc:
+            return {
+                "content": [{"type": "text", "text": str(exc)}],
+                "isError": True,
+            }
+        except Exception as exc:  # noqa: BLE001 — не роняем MCP-сервер
+            print(f"[hirify.me mcp] internal error: {exc!r}", file=sys.stderr)
+            return {
+                "content": [
+                    {"type": "text", "text": f"Внутренняя ошибка MCP-сервера: {exc}"}
+                ],
+                "isError": True,
+            }
+    raise LookupError(method)
+
+
+def send_message(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main():
+    for raw_line in sys.stdin:
+        raw_line = raw_line.strip()
+        if not raw_line:
+            continue
+        try:
+            message = json.loads(raw_line)
+        except ValueError:
+            continue
+        if not isinstance(message, dict):
+            continue
+        method = message.get("method")
+        if not method:
+            continue
+        message_id = message.get("id")
+        if message_id is None:
+            # Уведомления (например, notifications/initialized) ответа не требуют.
+            continue
+        params = message.get("params") or {}
+        try:
+            result = handle_request(method, params)
+            send_message({"jsonrpc": "2.0", "id": message_id, "result": result})
+        except LookupError:
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32601, "message": f"Method not found: {method}"},
+                }
+            )
+        except Exception as exc:  # noqa: BLE001
+            print(f"[hirify.me mcp] request error: {exc!r}", file=sys.stderr)
+            send_message(
+                {
+                    "jsonrpc": "2.0",
+                    "id": message_id,
+                    "error": {"code": -32603, "message": str(exc)},
+                }
+            )
+
+
+if __name__ == "__main__":
+    main()
