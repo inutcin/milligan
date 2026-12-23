@@ -1,8 +1,8 @@
 # Архитектура проекта Milligan
 
 Milligan — рабочее пространство OpenCode для ИИ-агентов, решающих задачи поиска
-вакансий (`vacancy_hunter`), ремонта кода по заявкам (`repairman`) и работы с
-почтой и Telegram (`secretary`).
+вакансий (`vacancy_hunter`), ремонта кода по заявкам (`repairman`), работы с
+почтой и Telegram (`secretary`) и учёта финансов (`accountant`).
 
 ## Структура каталогов
 
@@ -33,6 +33,19 @@ milligan/
 │       ├── <agent>/
 │       └── vacancy_hunter/
 │           └── profiles/
+├── stores/
+│   └── agents/
+│       └── accountant/
+│           ├── expenses/
+│           │   ├── ACCOUNTS.md
+│           │   └── <ГГГГ-ММ>/
+│           └── incomes/
+│               ├── ACCOUNTS.md
+│               └── <ГГГГ-ММ>/
+├── tools/
+│   └── agents/
+│       └── accountant/
+│           └── accountant.py
 ├── AGENTS.md
 └── opencode.jsonc
 ```
@@ -43,26 +56,33 @@ milligan/
   - `agents/` — файлы описания агентов `<name>.md` с frontmatter
     (`description`, `mode`) и системной инструкцией: `vacancy_hunter.md` —
     поиск и отбор вакансий, `repairman.md` — исправление ошибок в коде,
-    `secretary.md` — работа с почтой и Telegram.
+    `secretary.md` — работа с почтой и Telegram, `accountant.md` — учёт трат,
+    пополнений и переводов.
 - **`issues/`** — заявки и задачи, адресованные агентам.
-  - `agents/` — разбивка по агентам (`repairman`, `vacancy_hunter`, `secretary`).
+  - `agents/` — разбивка по агентам (`accountant`, `repairman`, `vacancy_hunter`, `secretary`).
   - `agents/<agent>/<ГГГГ-ММ>/<ГГГГ-ММ-ДД>/` — заявки по месяцам и дням.
     Имя файла: `<статус>-<ГГГГ-ММ-ДД_ЧЧ_ММ_СС>.md`, где статус один из:
     `01new` (новая), `02processed` (выполняется), `03done` (выполнена),
     `04failed` (не выполнена), `05rejected` (отклонена),
     `06reopened` (переоткрыта).
 - **`reports/`** — отчёты агентов о выполненной работе.
-  - `agents/` — разбивка по агентам (`repairman`, `vacancy_hunter`, `secretary`).
+  - `agents/` — разбивка по агентам (`accountant`, `repairman`, `vacancy_hunter`, `secretary`).
   - `agents/<agent>/<ГГГГ-ММ>/<ГГГГ-ММ-ДД>/` — отчёты по месяцам и дням.
     Имя файла: `<ГГГГ-ММ-ДД_ЧЧ_ММ_СС>.md`. Формат отчёта определяется
     `REPORT.md` в спецификации соответствующего агента, например
     `specs/agents/vacancy_hunter/REPORT.md`.
 - **`specs/`** — спецификации и технические задания для агентов.
-  - `agents/` — разбивка по агентам (`repairman`, `vacancy_hunter`, `secretary`).
+  - `agents/` — разбивка по агентам (`accountant`, `repairman`, `vacancy_hunter`, `secretary`).
   - `agents/<agent>/` — требования и правила работы агента, а также `REPORT.md`
     с форматом отчёта.
   - `agents/vacancy_hunter/profiles/` — профили соискателей (например,
     `senior_php_developer/`), каждый со своим `AGENTS.md`.
+- **`stores/`** — данные агентов.
+  - `agents/accountant/` — учёт финансов: `expenses/` (дневные журналы трат и
+    `ACCOUNTS.md`), `incomes/` (дневные журналы пополнений и переводов и
+    `ACCOUNTS.md`).
+- **`tools/`** — вспомогательные скрипты.
+  - `agents/accountant/accountant.py` — проверка журналов и подсчёты итогов и остатков.
 - **`mcp/`** — данные и интеграции внешних источников. Все MCP-серверы
   подключаются как CLI-скрипты.
   - `messages/` — интеграции обмена сообщениями.
@@ -86,7 +106,7 @@ milligan/
 
 ## Соглашения
 
-- Данные разделяются по агентам: `repairman`, `vacancy_hunter`, `secretary`.
+- Данные разделяются по агентам: `accountant`, `repairman`, `vacancy_hunter`, `secretary`.
 - В каждом каталоге есть собственный `AGENTS.md` с описанием назначения.
 - Проблемы с MCP-серверами оформляются как заявка для агента `repairman`.
 - Нельзя напрямую читать `.env`-файлы.

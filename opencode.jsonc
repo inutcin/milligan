@@ -25,28 +25,28 @@
       "hh-ru": {
         "type": "local",
         "command": [
-          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/hh.ru/mcp"
+          "mcp/web/jobs/hh.ru/mcp"
         ],
         "enabled": true
       },
       "hirify-me": {
         "type": "local",
         "command": [
-          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/hirify.me/mcp"
+          "mcp/web/jobs/hirify.me/mcp"
         ],
         "enabled": true
       },
       "trudvsem-ru": {
         "type": "local",
         "command": [
-          "/home/r-asian/pack/Projects/Personal/milligan/mcp/web/jobs/trudvsem.ru/mcp"
+          "mcp/web/jobs/trudvsem.ru/mcp"
         ],
         "enabled": true
       },
       "billy-milligan-remote-bot": {
         "type": "local",
         "command": [
-          "/home/r-asian/pack/Projects/Personal/milligan/mcp/messages/telegram/bots/billy_milligan_remote_bot/mcp"
+          "mcp/messages/telegram/bots/billy_milligan_remote_bot/mcp"
         ],
         "enabled": true
       }

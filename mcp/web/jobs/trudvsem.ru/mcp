@@ -47,7 +47,9 @@ BASE_URL = os.environ.get(
 ).rstrip("/")
 SITE_URL = os.environ.get("TRUDVSEM_SITE_URL", "https://trudvsem.ru").rstrip("/")
 API_PREFIX = "/api/v1"
-TIMEOUT = float(os.environ.get("TRUDVSEM_TIMEOUT", "30"))
+# API trudvsem может отвечать медленно (до ~60 с), поэтому таймаут по умолчанию
+# увеличен до 90 с.
+TIMEOUT = float(os.environ.get("TRUDVSEM_TIMEOUT", "90"))
 
 # Жёсткий лимит: не более 1 запроса в секунду, даже если в .env указано меньше.
 MIN_INTERVAL = 1.0
@@ -590,11 +592,12 @@ def fetch_json(path, params=None):
         try:
             response = polite_get(url, params=params)
         except requests.Timeout:
-            if attempt < MAX_RETRIES:
-                time.sleep(retry_wait_seconds(attempt))
-                attempt += 1
-                continue
-            raise ToolError(f"Таймаут запроса к trudvsem ({TIMEOUT:g} с): {url}")
+            raise ToolError(
+                f"Таймаут запроса к trudvsem ({TIMEOUT:g} с): {url}. "
+                "API trudvsem не ответил за отведённое время (возможно, "
+                "перегружен); повторите запрос позже или увеличьте "
+                "TRUDVSEM_TIMEOUT."
+            )
         except requests.RequestException as exc:
             if attempt < MAX_RETRIES:
                 time.sleep(retry_wait_seconds(attempt))

@@ -1,6 +1,6 @@
 # issues/agents
 
-Заявки и задачи для агентов, разделённые по подкаталогам с именем агента (`repairman`, `vacancy_hunter`, `secretary`).
+Заявки и задачи для агентов, разделённые по подкаталогам с именем агента (`accountant`, `repairman`, `vacancy_hunter`, `secretary`).
 
 ## Иерархия файлов следующая:
 
